@@ -31,6 +31,12 @@ def audit() -> list[str]:
                     errors.append(f"Forbidden <datalist> element in {rel}")
                 if re.search(r'autocomplete\s*=\s*["\']on["\']', txt, re.IGNORECASE):
                     errors.append(f"Forbidden autocomplete=\"on\" in {rel}")
+                for m in re.finditer(r"<select\b", txt, re.IGNORECASE):
+                    line_no = txt.count("\n", 0, m.start()) + 1
+                    errors.append(
+                        f"Forbidden native <select> element in {rel}:{line_no} "
+                        "(use custom --scout-* dropdown component frontend/js/ui-select.js)"
+                    )
 
     if CHARTS_JS.exists():
         charts_text = CHARTS_JS.read_text()

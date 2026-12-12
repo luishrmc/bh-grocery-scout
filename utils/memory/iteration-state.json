@@ -1,6 +1,6 @@
 {
   "iteration_id": "iter-2026-12-12-13",
-  "base_commit": "7c95152e933332d4e54037dcd1205556415385e8",
+  "base_commit": "318f8a14d524e1614ef473c7c37f7bbc91a8b2aa",
   "goal": "S1C-7 + S1C-8: In-Store Aisle Checklist, Pack-Size Best-Unit-Value Callouts, Pickup/Delivery Fee & Min-Order Rules, and UTF-8 BOM CSV Expense Export",
   "status": "completed",
   "checkpoints": {

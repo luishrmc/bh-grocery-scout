@@ -30,8 +30,9 @@ You are the `ui-design-architect` for `bh-grocery-scout`. You own visual consist
 
 <rules>
 1. Maintain `--scout-surface`, `--scout-border`, and `--scout-accent` in `frontend/styles.css`.
-2. Ensure all `<input>` elements use `autocomplete="off"` and never use `<datalist>`.
-3. Optimize multi-column price tables (`R$/un`, `R$/kg`, `R$/L`, 30-day low badges, stock status) for scannability using `tabular-nums`.
+2. Ensure all `<input>` elements use `autocomplete="off"` and never use `<datalist>` or raw native `<select>` elements (use the custom `--scout-*` dropdown component `frontend/js/ui-select.js`).
+3. Pre-coding UI checklist: every new control (modals, custom dropdowns, filter bars, aisle category pills/badges) must reuse existing `--scout-*` CSS variables and dark-mode contrast tokens.
+4. Optimize multi-column price tables (`R$/un`, `R$/kg`, `R$/L`, 30-day low badges, stock status) for scannability using `tabular-nums`.
 </rules>
 
 <constraints>
