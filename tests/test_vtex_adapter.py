@@ -1,0 +1,1028 @@
+"""Offline mocked and live probe tests for VTEX Click & Collect adapter."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import httpx
+import pytest
+
+from backend.scrapers.base import (
+    CatalogCandidate,
+    PickupQuote,
+    PickupSession,
+    StoreAdapter,
+    StoreAdapterError,
+    StoreSessionConfig,
+    UnitNorm,
+    normalize_unit_price,
+)
+from backend.scrapers.vtex import VtexAdapter
+
+
+def test_normalize_unit_price_standard_weights_and_volumes() -> None:
+    kg_norm = normalize_unit_price(25.0, "Arroz Tipo 1 Camil 5kg")
+    assert kg_norm == UnitNorm(unit_price=5.0, unit_type="kg")
+
+    g_norm = normalize_unit_price(6.50, "Cafe Torrado 500g")
+    assert g_norm == UnitNorm(unit_price=13.0, unit_type="kg")
+
+    l_comma_norm = normalize_unit_price(9.0, "Refrigerante Guarana 1,5L")
+    assert l_comma_norm == UnitNorm(unit_price=6.0, unit_type="L")
+
+    l_dot_norm = normalize_unit_price(9.0, "Refrigerante Guarana 1.5L")
+    assert l_dot_norm == UnitNorm(unit_price=6.0, unit_type="L")
+
+
+def test_normalize_unit_price_multipacks_and_units() -> None:
+    pack_ml = normalize_unit_price(21.0, "Cerveja Pilsen Pack 6x350ml")
+    assert pack_ml == UnitNorm(unit_price=10.0, unit_type="L")
+
+    pack_l = normalize_unit_price(60.0, "Leite Integral Caixa 12x1L")
+    assert pack_l == UnitNorm(unit_price=5.0, unit_type="L")
+
+    eggs = normalize_unit_price(24.0, "Ovos Brancos Grandes 30 ovos")
+    assert eggs == UnitNorm(unit_price=0.8, unit_type="un")
+
+
+def test_normalize_unit_price_fallback_and_unparseable() -> None:
+    fallback = normalize_unit_price(
+        10.0,
+        "Queijo Minas Frescal",
+        measurement_unit="g",
+        unit_multiplier=500.0,
+    )
+    assert fallback == UnitNorm(unit_price=20.0, unit_type="kg")
+
+    assert normalize_unit_price(10.0, "Produto Sem Quantidade Definida") is None
+    assert normalize_unit_price(None, "Arroz 5kg") is None
+    assert normalize_unit_price(0.0, "Arroz 5kg") is None
+
+
+def test_dto_aliases_and_error() -> None:
+    assert PickupSession is StoreSessionConfig
+    session = StoreSessionConfig(
+        store_slug="carrefour",
+        base_url="https://mercado.carrefour.com.br",
+        cep="31270110",
+    )
+    assert session.seller_id == "1"
+    candidate = CatalogCandidate(
+        sku_id="123",
+        product_id="456",
+        title="Arroz 5kg",
+        seller_id="1",
+    )
+    assert candidate.unit_multiplier == 1.0
+    quote = PickupQuote(
+        store_slug="carrefour",
+        sku_id="123",
+        seller_id="1",
+        pickup_point_id="100",
+        delivery_channel="pickup-in-point",
+        in_stock=False,
+        scraped_date="2026-12-12",
+    )
+    assert quote.price is None
+    with pytest.raises(StoreAdapterError):
+        raise StoreAdapterError("boom")
+
+
+def test_vtex_adapter_resolve_and_search_catalog() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/checkout/pub/pickup-points":
+            assert request.url.params["postalCode"] == "31270110"
+            assert request.url.params["countryCode"] == "BRA"
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "distance": 4.2,
+                            "pickupPoint": {
+                                "id": "branch-far",
+                                "friendlyName": "Carrefour Centro",
+                            },
+                        },
+                        {
+                            "distance": 1.1,
+                            "pickupPoint": {
+                                "id": "branch-pampulha",
+                                "friendlyName": "Carrefour Pampulha",
+                            },
+                        },
+                    ]
+                },
+            )
+        if request.url.path == "/api/catalog_system/pub/products/search/":
+            assert request.url.params["ft"] == "arroz 5kg"
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "productId": "prod-1",
+                        "productName": "Arroz Tipo 1 Camil 5kg",
+                        "brand": "Camil",
+                        "link": "https://mercado.carrefour.com.br/arroz-camil-5kg/p",
+                        "items": [
+                            {
+                                "itemId": "sku-1",
+                                "nameComplete": "Arroz Tipo 1 Camil 5kg",
+                                "measurementUnit": "kg",
+                                "unitMultiplier": 5.0,
+                                "images": [{"imageUrl": "https://img.example/arroz.jpg"}],
+                                "sellers": [
+                                    {
+                                        "sellerId": "carrefourbr1",
+                                        "sellerDefault": True,
+                                        "commertialOffer": {"Price": 99.99},
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            )
+        return httpx.Response(404)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = VtexAdapter("carrefour", "https://mercado.carrefour.com.br", client=client)
+            assert isinstance(adapter, StoreAdapter)
+            session = await adapter.resolve_pickup_session("31270-110")
+            assert session.cep == "31270110"
+            assert session.pickup_point_id == "branch-pampulha"
+            assert session.pickup_point_name == "Carrefour Pampulha"
+
+            candidates = await adapter.search_catalog("arroz 5kg", session, limit=5)
+            assert len(candidates) == 1
+            assert candidates[0].sku_id == "sku-1"
+            assert candidates[0].seller_id == "carrefourbr1"
+            assert candidates[0].title == "Arroz Tipo 1 Camil 5kg"
+
+    asyncio.run(run())
+
+
+def test_vtex_quote_pickup_isolates_delivery_and_filters_branch() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/checkout/pub/orderForms/simulation"
+        payload = json.loads(request.content.decode())
+        assert payload["postalCode"] == "31270110"
+        assert payload["country"] == "BRA"
+        return httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "id": "sku-1",
+                        "availability": "available",
+                        "sellingPrice": 850,
+                        "listPrice": 1000,
+                    }
+                ],
+                "logisticsInfo": [
+                    {
+                        "itemIndex": 0,
+                        "slas": [
+                            {
+                                "id": "Normal",
+                                "deliveryChannel": "delivery",
+                                "price": 1000,
+                            },
+                            {
+                                "id": "Retira-Outro",
+                                "deliveryChannel": "pickup-in-point",
+                                "pickupPointId": "branch-other",
+                                "price": 0,
+                            },
+                            {
+                                "id": "Retira-Pampulha",
+                                "deliveryChannel": "pickup-in-point",
+                                "pickupPointId": "branch-pampulha",
+                                "price": 0,
+                            },
+                        ],
+                    }
+                ],
+            },
+        )
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = VtexAdapter("carrefour", "https://mercado.carrefour.com.br", client=client)
+            session = StoreSessionConfig(
+                store_slug="carrefour",
+                base_url="https://mercado.carrefour.com.br",
+                cep="31270110",
+                pickup_point_id="branch-pampulha",
+                seller_id="1",
+            )
+            candidate = CatalogCandidate(
+                sku_id="sku-1",
+                product_id="prod-1",
+                title="Arroz Camil 5kg",
+                seller_id="1",
+            )
+            quote = await adapter.quote_pickup(candidate, session)
+            assert quote.in_stock is True
+            assert quote.delivery_channel == "pickup-in-point"
+            assert quote.pickup_point_id == "branch-pampulha"
+            assert quote.price == 8.50
+            assert quote.list_price == 10.00
+            assert quote.unit_price == 1.70
+            assert quote.unit_type == "kg"
+            assert len(quote.scraped_date) == 10
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "sim_payload",
+    [
+        {
+            "items": [{"id": "sku-1", "availability": "available", "sellingPrice": 1000}],
+            "logisticsInfo": [
+                {
+                    "itemIndex": 0,
+                    "slas": [{"id": "Normal", "deliveryChannel": "delivery", "price": 500}],
+                }
+            ],
+        },
+        {
+            "items": [{"id": "sku-1", "availability": "withoutStock", "sellingPrice": 850}],
+            "logisticsInfo": [
+                {
+                    "itemIndex": 0,
+                    "slas": [
+                        {
+                            "id": "Retira-Pampulha",
+                            "deliveryChannel": "pickup-in-point",
+                            "pickupPointId": "branch-pampulha",
+                            "price": 0,
+                        }
+                    ],
+                }
+            ],
+        },
+    ],
+)
+def test_vtex_quote_pickup_zero_delivery_fallback(sim_payload: dict) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=sim_payload)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = VtexAdapter("supernosso", "https://www.supernosso.com", client=client)
+            session = StoreSessionConfig(
+                store_slug="supernosso",
+                base_url="https://www.supernosso.com",
+                cep="31270110",
+                pickup_point_id="branch-pampulha",
+            )
+            candidate = CatalogCandidate(
+                sku_id="sku-1",
+                product_id="prod-1",
+                title="Arroz Camil 5kg",
+                seller_id="1",
+            )
+            quote = await adapter.quote_pickup(candidate, session)
+            assert quote.in_stock is False
+            assert quote.price is None
+            assert quote.list_price is None
+            assert quote.unit_price is None
+            assert quote.unit_type is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "response_factory",
+    [
+        lambda _req: httpx.Response(429, text="rate limited"),
+        lambda _req: httpx.Response(503, text="service unavailable"),
+        lambda _req: httpx.Response(200, text="not-valid-json{{{"),
+    ],
+)
+def test_vtex_adapter_raises_store_adapter_error_on_http_or_json_failure(response_factory) -> None:
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(response_factory)) as client:
+            adapter = VtexAdapter("carrefour", "https://mercado.carrefour.com.br", client=client)
+            session = StoreSessionConfig(
+                store_slug="carrefour",
+                base_url="https://mercado.carrefour.com.br",
+                cep="31270110",
+                pickup_point_id="branch-pampulha",
+            )
+            candidate = CatalogCandidate(
+                sku_id="sku-1",
+                product_id="prod-1",
+                title="Arroz Camil 5kg",
+                seller_id="1",
+            )
+            with pytest.raises(StoreAdapterError):
+                await adapter.quote_pickup(candidate, session)
+
+    asyncio.run(run())
+
+
+def test_vtex_search_catalog_encodes_spaces_as_percent20() -> None:
+    """Supernosso VTEX Portal Search rejects '+' in ft= with HTTP 400; require %20."""
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        return httpx.Response(206, json=[])
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = VtexAdapter("supernosso", "https://www.supernosso.com", client=client)
+            session = StoreSessionConfig(
+                store_slug="supernosso",
+                base_url="https://www.supernosso.com",
+                cep="31270110",
+                pickup_point_id="supernossoiodelrey_423",
+            )
+            await adapter.search_catalog("arroz 5kg", session, limit=5)
+
+    asyncio.run(run())
+    assert len(seen_urls) == 1
+    assert "ft=arroz%205kg" in seen_urls[0]
+    assert "ft=arroz+5kg" not in seen_urls[0]
+
+
+def test_vtex_unpinned_session_resolves_simulation_pickup_branch_mismatch() -> None:
+    """KI-001: When /pickup-points and simulation disagree, unpinned sessions cache active SLA."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/checkout/pub/pickup-points":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "distance": 3.0,
+                            "pickupPoint": {
+                                "id": "supernossoiodelrey_423",
+                                "friendlyName": "Supernosso Del Rey",
+                            },
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/checkout/pub/orderForms/simulation":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "18343",
+                            "availability": "available",
+                            "sellingPrice": 2299,
+                            "listPrice": 2599,
+                        }
+                    ],
+                    "logisticsInfo": [
+                        {
+                            "itemIndex": 0,
+                            "slas": [
+                                {
+                                    "id": "Entrega Super Rápida",
+                                    "deliveryChannel": "delivery",
+                                    "price": 1990,
+                                },
+                                {
+                                    "id": "Retirar na Loja 71 (71)",
+                                    "name": "Retirar na Loja 71 (71)",
+                                    "deliveryChannel": "pickup-in-point",
+                                    "pickupPointId": "supernossoiobelvedere_71",
+                                    "price": 200,
+                                },
+                                {
+                                    "id": "Retirar na Loja (56)",
+                                    "name": "Retirar na Loja (56)",
+                                    "deliveryChannel": "pickup-in-point",
+                                    "pickupPointId": "supernossoioxua_56",
+                                    "price": 0,
+                                },
+                            ],
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = VtexAdapter("supernosso", "https://www.supernosso.com", client=client)
+            session = await adapter.resolve_pickup_session("31270110")
+            assert session.pickup_point_id == "supernossoiodelrey_423"
+
+            candidate = CatalogCandidate(
+                sku_id="18343",
+                product_id="100",
+                title="Arroz Branco Camil Tipo 1 5kg",
+                seller_id="1",
+            )
+            quote = await adapter.quote_pickup(candidate, session)
+            assert quote.in_stock is True
+            assert quote.pickup_point_id == "supernossoioxua_56"
+            assert quote.price == 22.99
+            assert quote.unit_price == 4.60
+            assert quote.unit_type == "kg"
+            assert session.pickup_point_id == "supernossoioxua_56"
+            assert session.pickup_point_name == "Retirar na Loja (56)"
+
+    asyncio.run(run())
+
+
+def test_vtex_pinned_session_enforces_strict_pickup_branch() -> None:
+    """Explicitly pinned pickup_point_id must not fall back to another pickup branch."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/checkout/pub/pickup-points":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "distance": 3.0,
+                            "pickupPoint": {
+                                "id": "supernossoiodelrey_423",
+                                "friendlyName": "Supernosso Del Rey",
+                            },
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/checkout/pub/orderForms/simulation":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [{"id": "18343", "availability": "available", "sellingPrice": 2299}],
+                    "logisticsInfo": [
+                        {
+                            "itemIndex": 0,
+                            "slas": [
+                                {
+                                    "id": "Retirar na Loja (56)",
+                                    "deliveryChannel": "pickup-in-point",
+                                    "pickupPointId": "supernossoioxua_56",
+                                    "price": 0,
+                                }
+                            ],
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = VtexAdapter("supernosso", "https://www.supernosso.com", client=client)
+            session = await adapter.resolve_pickup_session(
+                "31270110", pickup_point_id="supernossoiodelrey_423"
+            )
+            candidate = CatalogCandidate(
+                sku_id="18343",
+                product_id="100",
+                title="Arroz Branco Camil Tipo 1 5kg",
+                seller_id="1",
+            )
+            quote = await adapter.quote_pickup(candidate, session)
+            assert quote.in_stock is False
+            assert quote.pickup_point_id == "supernossoiodelrey_423"
+
+    asyncio.run(run())
+
+
+def test_vtex_search_catalog_filters_pet_food_and_ranks_query_tokens() -> None:
+    """KI-001: Exclude Pet Shop category mismatch and rank 'arroz 5kg' matches above 1kg."""
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            206,
+            json=[
+                {
+                    "productId": "pet-1",
+                    "productName": "Ração para Cães Dog Chow Carne, Frango e Arroz 2,5kg",
+                    "categories": ["/Pet Shop/Cães/Ração Para Cães/"],
+                    "items": [{"itemId": "47731", "sellers": [{"sellerId": "1"}]}],
+                },
+                {
+                    "productId": "rice-1kg",
+                    "productName": "Arroz Branco Camil 1kg",
+                    "categories": ["/Mercearia/Arroz/"],
+                    "items": [{"itemId": "11111", "sellers": [{"sellerId": "1"}]}],
+                },
+                {
+                    "productId": "rice-5kg",
+                    "productName": "Arroz Tio João Parboilizado Pacote 5 kg",
+                    "categories": ["/Mercearia/Arroz/"],
+                    "items": [{"itemId": "18096", "sellers": [{"sellerId": "1"}]}],
+                },
+            ],
+        )
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = VtexAdapter("supernosso", "https://www.supernosso.com", client=client)
+            session = StoreSessionConfig(
+                store_slug="supernosso",
+                base_url="https://www.supernosso.com",
+                cep="31270110",
+            )
+            candidates = await adapter.search_catalog("arroz 5kg", session, limit=5)
+            titles = [c.title for c in candidates]
+            assert all("Ração" not in t for t in titles)
+            assert titles[0] == "Arroz Tio João Parboilizado Pacote 5 kg"
+            assert titles[1] == "Arroz Branco Camil 1kg"
+
+    asyncio.run(run())
+
+
+def test_vtex_cookie_and_user_agent_overrides(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pytest.TempPathFactory
+) -> None:
+    """Hypothesis 3: Env vars and JSON session cache inject cookies and User-Agent headers."""
+    cache_file = tmp_path / "carrefour.json"
+    cache_file.write_text(
+        json.dumps({"cookies": {"vtex_segment": "seg-cache"}, "user_agent": "CacheUA/1.0"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SCOUT_SESSION_CACHE", str(cache_file))
+    monkeypatch.setenv("SCOUT_CARREFOUR_COOKIE", "cf_clearance=abc123; __cf_bm=xyz")
+    monkeypatch.setenv("USER_AGENT", "ScoutCustomUA/2.0")
+
+    seen_headers: list[tuple[str, str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(
+            (
+                request.url.path,
+                request.headers.get("cookie", ""),
+                request.headers.get("user-agent", ""),
+            )
+        )
+        if request.url.path == "/api/checkout/pub/pickup-points":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "distance": 1.0,
+                            "pickupPoint": {"id": "pp-1", "friendlyName": "Store 1"},
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/checkout/pub/regions":
+            return httpx.Response(200, json=[{"id": "v2.REG1"}])
+        if request.url.path == "/api/checkout/pub/orderForms/simulation":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [{"id": "sku-1", "availability": "available", "sellingPrice": 1998}],
+                    "logisticsInfo": [
+                        {
+                            "itemIndex": 0,
+                            "slas": [
+                                {
+                                    "id": "Click & Retire",
+                                    "deliveryChannel": "pickup-in-point",
+                                    "pickupPointId": "pp-1",
+                                    "price": 0,
+                                }
+                            ],
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = VtexAdapter(
+                "carrefour", "https://carrefourbrfood.vtexcommercestable.com.br", client=client
+            )
+            session = await adapter.resolve_pickup_session("31270110")
+            assert session.cookies["vtex_segment"] == "seg-cache"
+            assert session.cookies["cf_clearance"] == "abc123"
+            assert session.cookies["__cf_bm"] == "xyz"
+            assert session.user_agent == "ScoutCustomUA/2.0"
+
+            candidate = CatalogCandidate(
+                sku_id="sku-1", product_id="p-1", title="Arroz Patosul 5kg", seller_id="1"
+            )
+            quote = await adapter.quote_pickup(candidate, session)
+            assert quote.in_stock is True
+            assert quote.price == 19.98
+
+    asyncio.run(run())
+    assert len(seen_headers) >= 3
+    for _path, cookie_hdr, ua_hdr in seen_headers:
+        assert "cf_clearance=abc123" in cookie_hdr
+        assert "vtex_segment=seg-cache" in cookie_hdr
+        assert ua_hdr == "ScoutCustomUA/2.0"
+
+
+def test_vtex_carrefour_intelligent_search_and_sales_channel() -> None:
+    """Carrefour Food uses sales_channel=2, regionId, count=30, and intelligent-search/trade-policy/2."""
+    seen_is_params: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/checkout/pub/pickup-points":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "distance": 2.7,
+                            "pickupPoint": {
+                                "id": "carrefourbr161_carrefourbrfood161-161_2",
+                                "friendlyName": "HIPERMERCADO PAMPULHA",
+                            },
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/checkout/pub/regions":
+            assert request.url.params["postalCode"] == "31270110"
+            return httpx.Response(200, json=[{"id": "v2.BHREGION"}])
+        if (
+            request.url.path
+            == "/api/io/_v/api/intelligent-search/product_search/trade-policy/2"
+        ):
+            params = dict(request.url.params)
+            seen_is_params.append(params)
+            if params.get("query") == "arroz 5kg" and params.get("regionId") == "v2.BHREGION":
+                return httpx.Response(
+                    200,
+                    json={
+                        "products": [
+                            {
+                                "productId": "327255303",
+                                "productName": "ARROZ TP 1 PATOSUL 5KG",
+                                "link": "/arroz-tp-1-patosul-5kg-4029445/p",
+                                "categories": ["/Mercearia/Arroz/"],
+                                "items": [
+                                    {
+                                        "itemId": "328832260",
+                                        "nameComplete": "ARROZ TP 1 PATOSUL 5KG",
+                                        "measurementUnit": "un",
+                                        "unitMultiplier": 1,
+                                        "sellers": [{"sellerId": "1"}],
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"products": []})
+        if request.url.path == "/api/checkout/pub/orderForms/simulation":
+            assert request.url.params["sc"] == "2"
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "328832260",
+                            "availability": "available",
+                            "sellingPrice": 1998,
+                            "listPrice": 1998,
+                        }
+                    ],
+                    "logisticsInfo": [
+                        {
+                            "itemIndex": 0,
+                            "slas": [
+                                {
+                                    "id": "Click & Retire (carrefourbrfood161-161_2)",
+                                    "name": "Click & Retire (carrefourbrfood161-161_2)",
+                                    "deliveryChannel": "pickup-in-point",
+                                    "pickupPointId": "carrefourbrfood161_carrefourbrfood161-161_2",
+                                    "price": 0,
+                                }
+                            ],
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = VtexAdapter(
+                "carrefour", "https://carrefourbrfood.vtexcommercestable.com.br", client=client
+            )
+            session = await adapter.resolve_pickup_session("31270110")
+            assert session.sales_channel == "2"
+            assert session.region_id == "v2.BHREGION"
+
+            candidates = await adapter.search_catalog("arroz 5kg", session, limit=5)
+            assert seen_is_params[0]["query"] == "arroz 5kg"
+            assert seen_is_params[0]["regionId"] == "v2.BHREGION"
+            assert int(seen_is_params[0]["count"]) >= 30
+            assert len(candidates) == 1
+            assert candidates[0].sku_id == "328832260"
+            assert (
+                candidates[0].product_url
+                == "https://carrefourbrfood.vtexcommercestable.com.br/arroz-tp-1-patosul-5kg-4029445/p"
+            )
+
+            quote = await adapter.quote_pickup(candidates[0], session)
+            assert quote.in_stock is True
+            assert quote.price == 19.98
+            assert quote.unit_price == 4.0
+            assert quote.unit_type == "kg"
+            assert quote.pickup_point_id == "carrefourbrfood161_carrefourbrfood161-161_2"
+
+    asyncio.run(run())
+
+
+def test_vtex_public_url_and_pickup_branch_name() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/checkout/pub/pickup-points":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "distance": 1.2,
+                            "pickupPoint": {
+                                "id": "carrefourbr161_carrefourbrfood161-161_2",
+                                "friendlyName": "HIPERMERCADO PAMPULHA",
+                            },
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/checkout/pub/regions":
+            return httpx.Response(200, json=[{"id": "v2.BHREGION"}])
+        if (
+            request.url.path
+            == "/api/io/_v/api/intelligent-search/product_search/trade-policy/2"
+        ):
+            return httpx.Response(
+                200,
+                json={
+                    "products": [
+                        {
+                            "productId": "327255303",
+                            "productName": "ARROZ TP 1 PATOSUL 5KG",
+                            "link": "/arroz-tp-1-patosul-5kg-4029445/p",
+                            "categories": ["/Mercearia/Arroz/"],
+                            "items": [
+                                {
+                                    "itemId": "328832260",
+                                    "nameComplete": "ARROZ TP 1 PATOSUL 5KG",
+                                    "measurementUnit": "un",
+                                    "unitMultiplier": 1,
+                                    "sellers": [{"sellerId": "1"}],
+                                }
+                            ],
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/checkout/pub/orderForms/simulation":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "328832260",
+                            "availability": "available",
+                            "sellingPrice": 1998,
+                            "listPrice": 1998,
+                        }
+                    ],
+                    "logisticsInfo": [
+                        {
+                            "itemIndex": 0,
+                            "slas": [
+                                {
+                                    "id": "Click & Retire (carrefourbrfood161-161_2)",
+                                    "name": "Click & Retire (carrefourbrfood161-161_2)",
+                                    "deliveryChannel": "pickup-in-point",
+                                    "pickupPointId": "carrefourbrfood161_carrefourbrfood161-161_2",
+                                    "pickupStoreInfo": {"friendlyName": "HIPERMERCADO PAMPULHA"},
+                                    "price": 0,
+                                }
+                            ],
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = VtexAdapter(
+                "carrefour", "https://carrefourbrfood.vtexcommercestable.com.br", client=client
+            )
+            session = await adapter.resolve_pickup_session("31270110")
+            assert session.pickup_branch_name == "HIPERMERCADO PAMPULHA"
+
+            candidates = await adapter.search_catalog("arroz 5kg", session, limit=5)
+            assert len(candidates) == 1
+            assert (
+                candidates[0].product_url
+                == "https://carrefourbrfood.vtexcommercestable.com.br/arroz-tp-1-patosul-5kg-4029445/p"
+            )
+            assert (
+                candidates[0].public_url
+                == "https://mercado.carrefour.com.br/arroz-tp-1-patosul-5kg-4029445/p"
+            )
+
+            quote = await adapter.quote_pickup(candidates[0], session)
+            assert quote.in_stock is True
+            assert quote.pickup_branch_name == "HIPERMERCADO PAMPULHA"
+            assert (
+                quote.public_url
+                == "https://mercado.carrefour.com.br/arroz-tp-1-patosul-5kg-4029445/p"
+            )
+
+    asyncio.run(run())
+
+
+def test_vtex_carrefour_recall_fallback_filters_pack_sizes_and_augments_brands() -> None:
+    """When regional exact search returns <3 items, augment with base-token & un-regioned 5kg matches."""
+    seen_calls: list[dict[str, str]] = []
+
+    def _make_product(
+        pid: str,
+        sku_id: str,
+        name: str,
+        *,
+        unit: str = "un",
+        multiplier: float = 1.0,
+        brand: str = "Marca",
+    ) -> dict:
+        return {
+            "productId": pid,
+            "productName": name,
+            "brand": brand,
+            "link": f"/prod-{pid}/p",
+            "categories": ["/Mercearia/Arroz/"],
+            "items": [
+                {
+                    "itemId": sku_id,
+                    "nameComplete": name,
+                    "measurementUnit": unit,
+                    "unitMultiplier": multiplier,
+                    "sellers": [{"sellerId": "1"}],
+                }
+            ],
+        }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/checkout/pub/pickup-points":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "distance": 2.7,
+                            "pickupPoint": {
+                                "id": "carrefourbr161_carrefourbrfood161-161_2",
+                                "friendlyName": "HIPERMERCADO PAMPULHA",
+                            },
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/checkout/pub/regions":
+            return httpx.Response(200, json=[{"id": "v2.BHREGION"}])
+        if (
+            request.url.path
+            == "/api/io/_v/api/intelligent-search/product_search/trade-policy/2"
+        ):
+            params = dict(request.url.params)
+            seen_calls.append(params)
+            assert int(params["count"]) >= 30
+            q = params.get("query")
+            reg = params.get("regionId")
+            if q == "arroz 5kg" and reg == "v2.BHREGION":
+                return httpx.Response(
+                    200,
+                    json={
+                        "products": [
+                            _make_product("p1", "sku-patosul", "ARROZ TP 1 PATOSUL 5KG", brand="Patosul")
+                        ]
+                    },
+                )
+            if q == "arroz" and reg == "v2.BHREGION":
+                return httpx.Response(
+                    200,
+                    json={
+                        "products": [
+                            _make_product(
+                                "p-bar",
+                                "sku-bar",
+                                "Barrinha de Flocos de Arroz Integral 100g",
+                            ),
+                            _make_product(
+                                "p-spec",
+                                "sku-camil-spec",
+                                "Arroz Branco Camil Tipo 1",
+                                unit="kg",
+                                multiplier=5.0,
+                                brand="Camil",
+                            ),
+                        ]
+                    },
+                )
+            if q == "arroz 5kg" and reg is None:
+                return httpx.Response(
+                    200,
+                    json={
+                        "products": [
+                            _make_product("p1", "sku-patosul", "ARROZ TP 1 PATOSUL 5KG", brand="Patosul"),
+                        ]
+                    },
+                )
+            if q == "arroz" and reg is None:
+                return httpx.Response(
+                    200,
+                    json={
+                        "products": [
+                            _make_product(
+                                "p2",
+                                "sku-tiojoao",
+                                "Arroz Branco Longo-fino Tipo 1 Tio João 5 KG",
+                                brand="Tio João",
+                            ),
+                            _make_product(
+                                "p3",
+                                "sku-pratofino",
+                                "Arroz Branco Prato Fino Tipo 1 5000g",
+                                brand="Prato Fino",
+                            ),
+                            _make_product(
+                                "p4",
+                                "sku-1kg",
+                                "Arroz Branco Camil Tipo 1 1kg",
+                                brand="Camil",
+                            ),
+                            _make_product(
+                                "p5",
+                                "sku-panela",
+                                "Panela de Arroz Elétrica 5 Xícaras",
+                            ),
+                        ]
+                    },
+                )
+        return httpx.Response(404)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = VtexAdapter(
+                "carrefour", "https://carrefourbrfood.vtexcommercestable.com.br", client=client
+            )
+            session = await adapter.resolve_pickup_session("31270110")
+            candidates = await adapter.search_catalog("arroz 5kg", session, limit=10)
+            skus = [c.sku_id for c in candidates]
+            assert skus == [
+                "sku-patosul",
+                "sku-tiojoao",
+                "sku-camil-spec",
+                "sku-pratofino",
+            ]
+            assert len(seen_calls) == 4
+            assert seen_calls[0]["regionId"] == "v2.BHREGION"
+            assert seen_calls[1]["query"] == "arroz"
+            assert seen_calls[1]["regionId"] == "v2.BHREGION"
+            assert "regionId" not in seen_calls[2]
+            assert seen_calls[3]["query"] == "arroz"
+            assert "regionId" not in seen_calls[3]
+
+    asyncio.run(run())
+
+
+@pytest.mark.live
+@pytest.mark.parametrize(
+    ("store_slug", "base_url"),
+    [
+        ("carrefour", "https://carrefourbrfood.vtexcommercestable.com.br"),
+        ("supernosso", "https://www.supernosso.com"),
+    ],
+)
+def test_vtex_live_probe_cep_31270110_arroz_5kg(store_slug: str, base_url: str) -> None:
+    """Manual live probe against Carrefour and Supernosso Click & Collect for CEP 31270110."""
+
+    async def run() -> None:
+        adapter = VtexAdapter(store_slug, base_url)
+        session = await adapter.resolve_pickup_session("31270110")
+        assert session.pickup_point_id
+        candidates = await adapter.search_catalog("arroz 5kg", session, limit=5)
+        assert len(candidates) > 0
+        quotes = [await adapter.quote_pickup(candidate, session) for candidate in candidates]
+        assert len(quotes) > 0
+        assert all(q.delivery_channel == "pickup-in-point" for q in quotes)
+        in_stock_quotes = [q for q in quotes if q.in_stock]
+        for quote in in_stock_quotes:
+            assert quote.price is not None and quote.price > 0
+            assert len(quote.scraped_date) == 10
+
+    asyncio.run(run())
