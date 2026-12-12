@@ -9,6 +9,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 
 import httpx
@@ -17,36 +18,62 @@ from fastapi.staticfiles import StaticFiles
 
 import backend.scheduler as sched_mod
 from backend.database import (
+    DuplicateSlugError,
+    create_grocery_list_item,
+    create_manual_store,
     create_product,
+    delete_grocery_list_item,
     delete_product,
     get_db,
     get_db_path,
     get_product_history,
+    get_store_by_slug,
+    get_user_settings,
     get_watchlist_compare,
     init_db,
     link_sku,
+    list_grocery_list,
     list_store_sessions,
     list_stores,
     list_watchlist,
+    log_manual_price,
     pin_watchlist_sku,
+    update_grocery_list_item,
+    update_product,
+    update_store_rules,
     upsert_store_session,
+    upsert_user_settings,
 )
 from backend.models import (
+    DEFAULT_TRANSPORT_COST_PER_KM,
+    CartExportRequest,
     CartSimulateRequest,
     CartSimulateResponse,
+    GroceryListItemCreate,
+    GroceryListItemResponse,
+    GroceryListItemUpdate,
     HealthResponse,
+    ManualPriceRequest,
+    ManualStoreCreate,
     ProductCreate,
     ProductHistoryResponse,
     ProductResponse,
+    ProductUpdate,
     ScrapeRunResponse,
     SearchResponse,
     SearchResultItem,
     SearchStoreError,
+    StoreRulesUpdate,
     StoreSessionResponse,
     StoreSessionUpdate,
     StoreSummary,
+    UserSettingsResponse,
+    UserSettingsUpdate,
     WatchlistCompareResponse,
     WatchlistPinRequest,
+    build_cart_export_csv,
+    enrich_compare_travel,
+    enrich_sessions_travel,
     simulate_split_cart,
 )
 from backend.scheduler import AdapterFactory, run_watchlist_scrape, start_scheduler, stop_scheduler
@@ -55,6 +82,7 @@ from backend.scrapers.base import (
     StoreSessionConfig,
     build_maps_url,
     invoke_quote_pickup_batch,
+    normalize_wgs84_coords,
 )
 from backend.scrapers.vtex import (
     _DEFAULT_HEADERS,
@@ -162,6 +190,7 @@ def create_watchlist_product(payload: ProductCreate) -> ProductResponse:
             name=payload.name.strip(),
             target_query=payload.target_query.strip(),
             unit_type=payload.unit_type,
+            category=payload.category,
         )
         created_links = []
         for link in payload.sku_links:
@@ -185,6 +214,34 @@ def create_watchlist_product(payload: ProductCreate) -> ProductResponse:
     return ProductResponse.model_validate(product)
 
 
+@app.patch("/api/watchlist/{product_id}", response_model=ProductResponse)
+def update_watchlist_product(product_id: int, payload: ProductUpdate) -> ProductResponse:
+    """Partially update a tracked watchlist product."""
+    fields = payload.model_fields_set
+    for non_nullable in ("name", "target_query"):
+        if non_nullable in fields and getattr(payload, non_nullable) is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Field '{non_nullable}' cannot be null",
+            )
+    with get_db() as conn:
+        product = update_product(
+            conn,
+            product_id,
+            fields_set=fields,
+            name=payload.name,
+            target_query=payload.target_query,
+            unit_type=payload.unit_type,
+            category=payload.category,
+        )
+    if product is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Product {product_id} not found",
+        )
+    return ProductResponse.model_validate(product)
+
+
 @app.delete("/api/watchlist/{product_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_watchlist_product(product_id: int) -> Response:
     """Delete a watchlist product and cascade to linked SKUs and price history."""
@@ -198,12 +255,176 @@ def delete_watchlist_product(product_id: int) -> Response:
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+@app.get("/api/settings", response_model=UserSettingsResponse)
+def get_settings() -> UserSettingsResponse:
+    """Return the singleton home origin configuration."""
+    with get_db() as conn:
+        settings = get_user_settings(conn)
+    return UserSettingsResponse.model_validate(settings)
+
+
+@app.put("/api/settings", response_model=UserSettingsResponse)
+def update_settings(payload: UserSettingsUpdate) -> UserSettingsResponse:
+    """Partially or fully update the singleton home origin address, CEP, coordinates, and transport cost."""
+    fields = payload.model_fields_set
+    for field_name in ("home_address", "cep", "home_lat", "home_lng", "transport_cost_per_km"):
+        if field_name in fields and getattr(payload, field_name) is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Field '{field_name}' cannot be null",
+            )
+
+    with get_db() as conn:
+        current = get_user_settings(conn)
+        resolved_address = (
+            payload.home_address
+            if "home_address" in fields and payload.home_address is not None
+            else str(current["home_address"])
+        )
+        raw_cep = (
+            payload.cep
+            if "cep" in fields and payload.cep is not None
+            else str(current["cep"])
+        )
+        resolved_cep = re.sub(r"\D", "", raw_cep)
+        if len(resolved_cep) != 8:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="CEP must contain 8 digits",
+            )
+        resolved_lat = (
+            payload.home_lat
+            if "home_lat" in fields and payload.home_lat is not None
+            else float(current["home_lat"])
+        )
+        resolved_lng = (
+            payload.home_lng
+            if "home_lng" in fields and payload.home_lng is not None
+            else float(current["home_lng"])
+        )
+        coords = normalize_wgs84_coords(resolved_lat, resolved_lng)
+        if coords is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Coordinates must be finite non-zero WGS84 latitude and longitude",
+            )
+        raw_cost = current.get("transport_cost_per_km")
+        resolved_transport_cost = (
+            float(payload.transport_cost_per_km)
+            if "transport_cost_per_km" in fields and payload.transport_cost_per_km is not None
+            else (float(raw_cost) if raw_cost is not None else DEFAULT_TRANSPORT_COST_PER_KM)
+        )
+        updated = upsert_user_settings(
+            conn,
+            home_address=resolved_address,
+            cep=resolved_cep,
+            home_lat=coords[0],
+            home_lng=coords[1],
+            transport_cost_per_km=resolved_transport_cost,
+        )
+    return UserSettingsResponse.model_validate(updated)
+
+
+@app.get("/api/stores", response_model=list[StoreSummary])
+def get_stores() -> list[StoreSummary]:
+    """Return all configured stores with minimum-order and delivery fee rules."""
+    with get_db() as conn:
+        stores = list_stores(conn)
+    return [StoreSummary.model_validate(row) for row in stores]
+
+
+@app.patch("/api/stores/{store_slug}/rules", response_model=StoreSummary)
+def patch_store_rules(store_slug: str, payload: StoreRulesUpdate) -> StoreSummary:
+    """Update minimum-order and delivery fee rules for a configured store."""
+    fields = payload.model_fields_set
+    for field_name in ("min_order_pickup", "min_order_delivery"):
+        if field_name in fields and getattr(payload, field_name) is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Field '{field_name}' cannot be null",
+            )
+    with get_db() as conn:
+        updated = update_store_rules(
+            conn,
+            store_slug.strip(),
+            fields_set=fields,
+            min_order_pickup=payload.min_order_pickup,
+            min_order_delivery=payload.min_order_delivery,
+            base_delivery_fee=payload.base_delivery_fee,
+            free_delivery_above=payload.free_delivery_above,
+        )
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Store {store_slug.strip()!r} not found",
+        )
+    return StoreSummary.model_validate(updated)
+
+
 @app.get("/api/stores/sessions", response_model=list[StoreSessionResponse])
 def get_store_sessions() -> list[StoreSessionResponse]:
-    """Return all saved Click & Collect store sessions."""
+    """Return all saved Click & Collect store sessions enriched with home travel estimates."""
     with get_db() as conn:
         sessions = list_store_sessions(conn)
-    return [StoreSessionResponse.model_validate(item) for item in sessions]
+        user_settings = get_user_settings(conn)
+    enriched = enrich_sessions_travel(sessions, user_settings)
+    return [StoreSessionResponse.model_validate(item) for item in enriched]
+
+
+@app.post(
+    "/api/stores/manual",
+    response_model=StoreSessionResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_manual_market(payload: ManualStoreCreate) -> StoreSessionResponse:
+    """Create a manual neighborhood market and its branch metadata."""
+    normalized_cep = re.sub(r"\D", "", payload.cep)
+    if len(normalized_cep) != 8:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="CEP must contain 8 digits",
+        )
+    if (payload.latitude is None) != (payload.longitude is None):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Both latitude and longitude must be provided together",
+        )
+    if payload.latitude is not None and payload.longitude is not None:
+        if normalize_wgs84_coords(payload.latitude, payload.longitude) is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Coordinates must be finite non-zero WGS84 latitude and longitude",
+            )
+
+    with get_db() as conn:
+        try:
+            session = create_manual_store(
+                conn,
+                name=payload.name,
+                slug=payload.slug,
+                branch_name=payload.branch_name,
+                branch_address=payload.branch_address,
+                branch_neighborhood=payload.branch_neighborhood,
+                cep=normalized_cep,
+                latitude=payload.latitude,
+                longitude=payload.longitude,
+                base_url=payload.base_url,
+                min_order_pickup=payload.min_order_pickup,
+                min_order_delivery=payload.min_order_delivery,
+                base_delivery_fee=payload.base_delivery_fee,
+                free_delivery_above=payload.free_delivery_above,
+            )
+        except DuplicateSlugError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        user_settings = get_user_settings(conn)
+
+    enriched = enrich_sessions_travel([session], user_settings)[0]
+    return StoreSessionResponse.model_validate(enriched)
 
 
 @app.put("/api/stores/sessions/{store_slug}", response_model=StoreSessionResponse)
@@ -215,11 +436,18 @@ def put_store_session(
     normalized_cep = re.sub(r"\D", "", payload.cep)
     if len(normalized_cep) != 8:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="CEP must contain 8 digits",
         )
     fields = payload.model_fields_set
     with get_db() as conn:
+        store = get_store_by_slug(conn, slug)
+        if store is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Unknown store slug: {slug!r}",
+            )
+        is_manual = store.get("source_type") == "manual"
         existing = {row["store_slug"]: row for row in list_store_sessions(conn)}.get(slug)
         cep_changed = existing is not None and str(existing["cep"]) != normalized_cep
         explicit_pickup = "pickup_point_id" in fields
@@ -240,23 +468,24 @@ def put_store_session(
 
         if explicit_pickup:
             pickup_point_id = payload.pickup_point_id
-        elif cep_changed:
+        elif cep_changed and not is_manual:
             pickup_point_id = None
         else:
             pickup_point_id = existing.get("pickup_point_id") if existing is not None else None
 
         pickup_reset = explicit_pickup and payload.pickup_point_id is None
+        clear_on_change = (not is_manual) and (cep_changed or pickup_reset)
 
         if "pickup_branch_name" in fields:
             pickup_branch_name = payload.pickup_branch_name
-        elif cep_changed or pickup_reset:
+        elif clear_on_change:
             pickup_branch_name = None
         else:
             pickup_branch_name = existing.get("pickup_branch_name") if existing is not None else None
 
         if "region_id" in fields:
             region_id = payload.region_id
-        elif cep_changed or pickup_reset:
+        elif clear_on_change:
             region_id = None
         else:
             region_id = existing.get("region_id") if existing is not None else None
@@ -264,7 +493,7 @@ def put_store_session(
         def _resolve_field(field_name: str, default: object = None) -> object:
             if field_name in fields:
                 return getattr(payload, field_name)
-            if cep_changed or pickup_reset:
+            if clear_on_change:
                 return None
             return existing.get(field_name) if existing is not None else default
 
@@ -276,7 +505,7 @@ def put_store_session(
             maps_url = payload.maps_url
         elif "latitude" in fields or "longitude" in fields:
             maps_url = build_maps_url(latitude, longitude)
-        elif cep_changed or pickup_reset:
+        elif clear_on_change:
             maps_url = None
         else:
             maps_url = existing.get("maps_url") if existing is not None else None
@@ -314,10 +543,12 @@ def put_store_session(
             )
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        user_settings = get_user_settings(conn)
     search_cache = getattr(request.app.state, "search_cache", None)
     if isinstance(search_cache, OrderedDict):
         search_cache.clear()
-    return StoreSessionResponse.model_validate(session)
+    enriched = enrich_sessions_travel([session], user_settings)[0]
+    return StoreSessionResponse.model_validate(enriched)
 
 
 @app.post("/api/scrape/run", response_model=ScrapeRunResponse)
@@ -373,7 +604,9 @@ async def search_products(
             )
         target_stores = [stores_by_slug[s] for s in requested_slugs]
     else:
-        target_stores = all_stores
+        target_stores = [
+            s for s in all_stores if s.get("source_type", "vtex") != "manual"
+        ]
 
     search_cache: OrderedDict[_SearchCacheKey, _SearchCacheEntry] | None = getattr(
         request.app.state, "search_cache", None
@@ -422,6 +655,8 @@ async def search_products(
     async def _search_store(
         store_row: dict,
     ) -> tuple[list[SearchResultItem], SearchStoreError | None, StoreSessionConfig | None]:
+        if store_row.get("source_type") == "manual":
+            return [], None, None
         slug = str(store_row["slug"])
         store_name = str(store_row["name"])
         base_url = str(store_row["base_url"])
@@ -604,9 +839,77 @@ def pin_to_watchlist(payload: WatchlistPinRequest) -> ProductResponse:
                 target_query=payload.target_query,
                 unit_type=payload.unit_type,
                 sku_data=payload.sku.model_dump(),
+                category=payload.category,
             )
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return ProductResponse.model_validate(product)
+
+
+@app.post(
+    "/api/watchlist/manual-price",
+    response_model=ProductResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def log_manual_market_price(payload: ManualPriceRequest) -> ProductResponse:
+    """Log or update a manual neighborhood market price snapshot on the watchlist."""
+    if payload.in_stock and payload.price is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Price is required when in_stock is true",
+        )
+    if (payload.wholesale_price is not None) != (payload.wholesale_min_qty is not None):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="wholesale_price and wholesale_min_qty must be provided together",
+        )
+    if payload.scraped_date is not None:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", payload.scraped_date):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="scraped_date must be YYYY-MM-DD",
+            )
+        try:
+            date.fromisoformat(payload.scraped_date)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Invalid scraped_date",
+            ) from exc
+    if payload.product_id is None and payload.product_name is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Either product_id or product_name is required",
+        )
+
+    with get_db() as conn:
+        try:
+            product = log_manual_price(
+                conn,
+                store_slug=payload.store_slug,
+                product_id=payload.product_id,
+                product_name=payload.product_name,
+                category=payload.category,
+                sku_id=payload.sku_id,
+                title=payload.title,
+                price=payload.price,
+                unit_price=payload.unit_price,
+                unit_type=payload.unit_type,
+                measurement_unit=payload.measurement_unit,
+                unit_multiplier=payload.unit_multiplier,
+                wholesale_price=payload.wholesale_price,
+                wholesale_min_qty=payload.wholesale_min_qty,
+                in_stock=payload.in_stock,
+                scraped_date=payload.scraped_date,
+                replace_today=payload.replace_today,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
     return ProductResponse.model_validate(product)
 
 
@@ -617,7 +920,9 @@ def get_watchlist_comparison(
     """Return watchlist comparison table with 30-day low flags and cheapest-offer highlights."""
     with get_db() as conn:
         data = get_watchlist_compare(conn, days=days)
-    return WatchlistCompareResponse.model_validate(data)
+        user_settings = get_user_settings(conn)
+    enriched = enrich_compare_travel(data, user_settings)
+    return WatchlistCompareResponse.model_validate(enriched)
 
 
 @app.get("/api/products/{product_id}/history", response_model=ProductHistoryResponse)
@@ -641,10 +946,109 @@ def simulate_cart(payload: CartSimulateRequest) -> CartSimulateResponse:
     """Evaluate single-store vs. optimal Click & Collect split-cart pricing."""
     with get_db() as conn:
         compare_data = get_watchlist_compare(conn, days=30)
+        user_settings = get_user_settings(conn)
     try:
-        return simulate_split_cart(compare_data, payload)
+        return simulate_split_cart(compare_data, payload, user_settings=user_settings)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@app.post("/api/cart/export-csv")
+def export_cart_csv(payload: CartExportRequest) -> Response:
+    """Export simulated cart breakdown as UTF-8 BOM CSV with proportional fee reconciliation."""
+    with get_db() as conn:
+        compare_data = get_watchlist_compare(conn, days=30)
+        user_settings = get_user_settings(conn)
+    try:
+        csv_content, filename = build_cart_export_csv(
+            compare_data, payload, user_settings=user_settings
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return Response(
+        content=csv_content.encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/grocery-list", response_model=list[GroceryListItemResponse])
+def get_grocery_list() -> list[GroceryListItemResponse]:
+    """Return all categorized grocery list items ordered unchecked-first then by id."""
+    with get_db() as conn:
+        items = list_grocery_list(conn)
+    return [GroceryListItemResponse.model_validate(item) for item in items]
+
+
+@app.post(
+    "/api/grocery-list",
+    response_model=GroceryListItemResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def add_grocery_list_item(payload: GroceryListItemCreate) -> GroceryListItemResponse:
+    """Create a categorized grocery list item with optional watchlist product link."""
+    with get_db() as conn:
+        try:
+            item = create_grocery_list_item(
+                conn,
+                name=payload.name,
+                category=payload.category,
+                quantity=payload.quantity,
+                product_id=payload.product_id,
+                checked=payload.checked,
+                notes=payload.notes,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return GroceryListItemResponse.model_validate(item)
+
+
+@app.patch("/api/grocery-list/{item_id}", response_model=GroceryListItemResponse)
+def patch_grocery_list_item(
+    item_id: int, payload: GroceryListItemUpdate
+) -> GroceryListItemResponse:
+    """Partially update a categorized grocery list item."""
+    fields = payload.model_fields_set
+    for non_nullable in ("name", "category", "quantity", "checked"):
+        if non_nullable in fields and getattr(payload, non_nullable) is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Field '{non_nullable}' cannot be null",
+            )
+    with get_db() as conn:
+        try:
+            item = update_grocery_list_item(
+                conn,
+                item_id,
+                fields_set=fields,
+                name=payload.name,
+                category=payload.category,
+                quantity=payload.quantity,
+                product_id=payload.product_id,
+                checked=payload.checked,
+                notes=payload.notes,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    if item is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Grocery list item {item_id} not found",
+        )
+    return GroceryListItemResponse.model_validate(item)
+
+
+@app.delete("/api/grocery-list/{item_id}", status_code=status.HTTP_204_NO_CONTENT)
+def remove_grocery_list_item(item_id: int) -> Response:
+    """Delete a categorized grocery list item by id."""
+    with get_db() as conn:
+        deleted = delete_grocery_list_item(conn, item_id)
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Grocery list item {item_id} not found",
+        )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 _FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"

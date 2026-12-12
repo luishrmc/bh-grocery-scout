@@ -1,9 +1,11 @@
 /**
- * Click & Collect Split-Cart Simulator panel (S1C-3).
+ * Click & Collect Split-Cart Simulator panel (S1C-3 / S1C-6 / S1C-8).
  */
 
-import { simulateCart } from "./api.js";
-import { escapeHtml, formatBrl, getState, refreshIcons, safeHttpUrl, setState } from "./state.js";
+import { exportCartCsv, simulateCart } from "./api.js";
+import { renderChecklist } from "./checklist.js";
+import { escapeHtml, formatBrl, formatTravelMeta, getState, refreshIcons, safeHttpUrl, setState } from "./state.js";
+import { mountSelect, setSelectValue } from "./ui-select.js";
 
 const MISSING_REASON_LABELS = {
     not_linked: "Not linked at store",
@@ -11,13 +13,183 @@ const MISSING_REASON_LABELS = {
     not_in_store_now: "Not in-store today (transfer only)",
 };
 
-export function initCart() {
+const boundCartEls = new WeakSet();
+let toastHandler = null;
+
+function resolveLandedTotal(obj, fallbackKey = "total_price") {
+    if (!obj) return 0;
+    if (obj.landed_total !== null && obj.landed_total !== undefined) {
+        return Number(obj.landed_total);
+    }
+    return Number(obj[fallbackKey] ?? 0);
+}
+
+function renderFeeBreakdown(obj, mode, itemsKey = "items_subtotal") {
+    if (!obj) return "";
+    const hasFeeFields =
+        obj.landed_total !== undefined ||
+        obj.fee_total !== undefined ||
+        obj.transport_fee !== undefined ||
+        obj.delivery_fee !== undefined;
+    if (!hasFeeFields) return "";
+
+    const itemsVal = Number(obj[itemsKey] ?? obj.items_subtotal ?? obj.store_subtotal ?? obj.total_price ?? 0);
+    let feeLabel;
+    if (mode === "delivery") {
+        const deliveryFee = Number(obj.delivery_fee ?? obj.fee_total ?? 0);
+        feeLabel = deliveryFee > 0 ? `Delivery: ${formatBrl(deliveryFee)}` : "Free delivery";
+    } else {
+        const transportFee = Number(obj.transport_fee ?? obj.fee_total ?? 0);
+        feeLabel = `Transport: ${formatBrl(transportFee)}`;
+    }
+    return `<div class="tabular-nums text-[11px] text-slate-400">Items: ${formatBrl(itemsVal)} · ${feeLabel}</div>`;
+}
+
+function renderMinOrderBadge(obj) {
+    if (!obj?.below_min_order) return "";
+    const minReq = Number(obj.min_order_required ?? 0);
+    const shortfall = Number(obj.min_order_shortfall ?? 0);
+    const slug = obj.store_slug || "";
+    const rulesBtn = slug
+        ? `<button type="button" data-store-rules-trigger="true" data-store-slug="${escapeHtml(slug)}" class="scout-btn-secondary px-2 py-0.5 text-[11px] text-slate-300">Rules</button>`
+        : "";
+    return `
+        <div class="flex flex-wrap items-center gap-1.5 pt-0.5">
+            <span class="scout-badge scout-badge-min-order tabular-nums">Min order ${formatBrl(minReq)} (short ${formatBrl(shortfall)})</span>
+            ${rulesBtn}
+        </div>
+    `;
+}
+
+function syncTransportCheckboxState() {
+    const includeTransportToggle = document.getElementById("cart-include-transport");
+    if (!includeTransportToggle) return;
+    const { cart } = getState();
+    const isDelivery = cart.fulfillmentMode === "delivery";
+    includeTransportToggle.checked = cart.includeTransportCost !== false;
+    includeTransportToggle.disabled = isDelivery;
+}
+
+function getActiveCartItems() {
+    const { cart } = getState();
+    return Object.entries(cart.quantities || {})
+        .map(([productId, quantity]) => ({
+            product_id: Number(productId),
+            quantity: Number(quantity),
+        }))
+        .filter((item) => item.product_id > 0 && item.quantity > 0);
+}
+
+export async function exportCurrentCartCsv() {
+    const items = getActiveCartItems();
+    if (items.length === 0) {
+        toastHandler?.("Add at least one item to your basket before exporting CSV.", "warn");
+        return null;
+    }
+
+    const exportBtn = document.getElementById("cart-export-csv-btn");
+    if (exportBtn) exportBtn.disabled = true;
+
+    const { cart } = getState();
+    try {
+        const result = await exportCartCsv({
+            items,
+            inStoreOnly: cart.inStoreOnly,
+            useWholesale: cart.useWholesale,
+            fulfillmentMode: cart.fulfillmentMode || "pickup",
+            includeTransportCost: cart.includeTransportCost !== false,
+            strategy: "optimal_split",
+        });
+
+        if (typeof document !== "undefined" && typeof document.createElement === "function") {
+            const hasObjectUrl =
+                typeof globalThis.URL?.createObjectURL === "function" && result.blob;
+            const href = hasObjectUrl
+                ? globalThis.URL.createObjectURL(result.blob)
+                : `data:text/csv;charset=utf-8,${encodeURIComponent(result.text || "")}`;
+            const link = document.createElement("a");
+            link.setAttribute?.("href", href);
+            link.setAttribute?.("download", result.filename);
+            link.href = href;
+            link.download = result.filename;
+            if (link.style) link.style.display = "none";
+            document.body?.appendChild?.(link);
+            link.click?.();
+            link.remove?.();
+            if (hasObjectUrl && typeof globalThis.URL?.revokeObjectURL === "function") {
+                globalThis.URL.revokeObjectURL(href);
+            }
+        }
+
+        toastHandler?.(`Exported ${result.filename}.`, "ok");
+        return result;
+    } catch (err) {
+        toastHandler?.(`CSV export failed: ${err.message}`, "error");
+        return null;
+    } finally {
+        if (exportBtn) exportBtn.disabled = false;
+    }
+}
+
+export function initCart({ showToast } = {}) {
+    if (typeof showToast === "function") {
+        toastHandler = showToast;
+    }
+
     const itemsListEl = document.getElementById("cart-items-list");
     const clearBtn = document.getElementById("cart-clear-btn");
     const inStoreToggle = document.getElementById("cart-in-store-only");
     const wholesaleToggle = document.getElementById("cart-use-wholesale");
+    const includeTransportToggle = document.getElementById("cart-include-transport");
+    const fulfillmentContainer = document.getElementById("cart-fulfillment-container");
+    const exportCsvBtn = document.getElementById("cart-export-csv-btn");
 
-    if (itemsListEl) {
+    if (fulfillmentContainer && !boundCartEls.has(fulfillmentContainer)) {
+        boundCartEls.add(fulfillmentContainer);
+        mountSelect(
+            fulfillmentContainer,
+            {
+                id: "cart-fulfillment-select",
+                name: "fulfillment_mode",
+                value: getState().cart.fulfillmentMode || "pickup",
+                options: [
+                    { value: "pickup", label: "Pickup (Click & Collect)" },
+                    { value: "delivery", label: "Home Delivery" },
+                ],
+                ariaLabel: "Fulfillment mode",
+                compact: true,
+            },
+            async ({ value }) => {
+                const nextMode = value === "delivery" ? "delivery" : "pickup";
+                setState((s) => {
+                    s.cart.fulfillmentMode = nextMode;
+                });
+                syncTransportCheckboxState();
+                await runCartSimulation();
+            }
+        );
+    }
+
+    if (includeTransportToggle && !boundCartEls.has(includeTransportToggle)) {
+        boundCartEls.add(includeTransportToggle);
+        syncTransportCheckboxState();
+        includeTransportToggle.addEventListener("change", async () => {
+            setState((s) => {
+                s.cart.includeTransportCost = Boolean(includeTransportToggle.checked);
+            });
+            await runCartSimulation();
+        });
+    }
+
+    if (exportCsvBtn && !boundCartEls.has(exportCsvBtn)) {
+        boundCartEls.add(exportCsvBtn);
+        exportCsvBtn.addEventListener("click", async () => {
+            await exportCurrentCartCsv();
+        });
+    }
+
+    if (itemsListEl && !boundCartEls.has(itemsListEl)) {
+        boundCartEls.add(itemsListEl);
         itemsListEl.addEventListener("click", async (event) => {
             const btn = event.target.closest("button[data-cart-action]");
             if (!btn) return;
@@ -36,7 +208,8 @@ export function initCart() {
         });
     }
 
-    if (clearBtn) {
+    if (clearBtn && !boundCartEls.has(clearBtn)) {
+        boundCartEls.add(clearBtn);
         clearBtn.addEventListener("click", async () => {
             setState((s) => {
                 s.cart.quantities = {};
@@ -47,7 +220,8 @@ export function initCart() {
         });
     }
 
-    if (inStoreToggle) {
+    if (inStoreToggle && !boundCartEls.has(inStoreToggle)) {
+        boundCartEls.add(inStoreToggle);
         inStoreToggle.addEventListener("change", async () => {
             setState((s) => {
                 s.cart.inStoreOnly = Boolean(inStoreToggle.checked);
@@ -56,7 +230,8 @@ export function initCart() {
         });
     }
 
-    if (wholesaleToggle) {
+    if (wholesaleToggle && !boundCartEls.has(wholesaleToggle)) {
+        boundCartEls.add(wholesaleToggle);
         wholesaleToggle.addEventListener("change", async () => {
             setState((s) => {
                 s.cart.useWholesale = Boolean(wholesaleToggle.checked);
@@ -97,6 +272,20 @@ export function addAllWatchlistToCart() {
     return true;
 }
 
+export function setCartQuantities(quantities) {
+    setState((s) => {
+        const next = {};
+        for (const [rawId, rawQty] of Object.entries(quantities || {})) {
+            const productId = Number(rawId);
+            const qty = Math.min(99, Math.max(0, Number(rawQty) || 0));
+            if (productId > 0 && qty > 0) {
+                next[productId] = qty;
+            }
+        }
+        s.cart.quantities = next;
+    });
+}
+
 export async function runCartSimulation() {
     const { cart, compare } = getState();
     const validIds = new Set((compare.products || []).map((p) => p.product_id));
@@ -108,12 +297,7 @@ export async function runCartSimulation() {
         }
     }
 
-    const items = Object.entries(cart.quantities)
-        .map(([productId, quantity]) => ({
-            product_id: Number(productId),
-            quantity: Number(quantity),
-        }))
-        .filter((item) => item.quantity > 0);
+    const items = getActiveCartItems();
 
     if (items.length === 0) {
         setState((s) => {
@@ -136,6 +320,8 @@ export async function runCartSimulation() {
             items,
             inStoreOnly: cart.inStoreOnly,
             useWholesale: cart.useWholesale,
+            fulfillmentMode: cart.fulfillmentMode || "pickup",
+            includeTransportCost: cart.includeTransportCost !== false,
         });
         setState((s) => {
             s.cart.loading = false;
@@ -156,6 +342,12 @@ export function renderCart() {
     const resultsEl = document.getElementById("cart-results");
     if (!listEl || !emptyEl || !resultsEl) return;
 
+    syncTransportCheckboxState();
+    const fulfillmentSelect = document.getElementById("cart-fulfillment-select");
+    if (fulfillmentSelect) {
+        setSelectValue(fulfillmentSelect, getState().cart.fulfillmentMode || "pickup", { silent: true });
+    }
+
     const { cart, compare } = getState();
     const productById = new Map((compare.products || []).map((p) => [p.product_id, p]));
     const entries = Object.entries(cart.quantities).filter(([, qty]) => Number(qty) > 0);
@@ -165,6 +357,7 @@ export function renderCart() {
         emptyEl.classList.remove("hidden");
         resultsEl.innerHTML =
             '<div class="scout-card flex h-full items-center justify-center p-6 text-xs text-slate-400">Basket simulation results will appear here once at least one product is in your cart.</div>';
+        renderChecklist();
         return;
     }
 
@@ -194,21 +387,25 @@ export function renderCart() {
         resultsEl.innerHTML =
             '<div class="scout-card flex h-full items-center justify-center p-6 text-xs text-slate-400">Simulating Click &amp; Collect split-cart...</div>';
         refreshIcons();
+        renderChecklist();
         return;
     }
 
     if (cart.error) {
         resultsEl.innerHTML = `<div class="scout-card border-rose-500/40 p-4 text-xs text-rose-300">Simulation error: ${escapeHtml(cart.error)}</div>`;
         refreshIcons();
+        renderChecklist();
         return;
     }
 
     const sim = cart.simulation;
     if (!sim) {
         refreshIcons();
+        renderChecklist();
         return;
     }
 
+    const simMode = sim.fulfillment_mode || cart.fulfillmentMode || "pickup";
     const bestSingle = sim.best_single_store;
     const split = sim.optimal_split;
     const savingsText =
@@ -224,7 +421,9 @@ export function renderCart() {
         ? "Full basket is only achievable by splitting across stores."
         : sim.recommend_split
           ? "Multi-store split is cheaper than any single store."
-          : "Single-store pickup matches or beats splitting.";
+          : simMode === "delivery"
+            ? "Single-store delivery matches or beats splitting."
+            : "Single-store pickup matches or beats splitting.";
 
     const singleStoreOptions = Array.isArray(sim.single_store_options) ? sim.single_store_options : [];
     const singleStoreListHtml =
@@ -237,10 +436,21 @@ export function renderCart() {
                             .map((opt) => {
                                 const totalItems = opt.available_count + opt.missing_count;
                                 const isBest = bestSingle && opt.store_slug === bestSingle.store_slug;
+                                const optManualBadge =
+                                    opt.source_type === "manual"
+                                        ? '<span class="scout-badge scout-badge-manual ml-1">Manual</span>'
+                                        : "";
+                                const optTravel = formatTravelMeta(opt);
+                                const optTravelHtml = optTravel
+                                    ? ` <span class="tabular-nums text-[10px] text-slate-400">· ${escapeHtml(optTravel)}</span>`
+                                    : "";
+                                const optMinOrderHtml = opt.below_min_order
+                                    ? ` <span class="scout-badge scout-badge-min-order tabular-nums ml-1">Short ${formatBrl(opt.min_order_shortfall ?? 0)}</span>`
+                                    : "";
                                 return `
                                     <li class="flex items-center justify-between gap-2 ${isBest ? "text-emerald-300 font-medium" : "text-slate-300"}">
-                                        <span class="min-w-0 truncate">${escapeHtml(opt.store_name)} <span class="text-slate-400">(${opt.available_count}/${totalItems})</span></span>
-                                        <span class="tabular-nums shrink-0">${formatBrl(opt.total_price)}</span>
+                                        <span class="min-w-0 truncate">${escapeHtml(opt.store_name)}${optManualBadge} <span class="text-slate-400">(${opt.available_count}/${totalItems})</span>${optTravelHtml}${optMinOrderHtml}</span>
+                                        <span class="tabular-nums shrink-0">${formatBrl(resolveLandedTotal(opt, "total_price"))}</span>
                                     </li>
                                 `;
                             })
@@ -248,6 +458,19 @@ export function renderCart() {
                     </ul>
                 </div>
             `
+            : "";
+
+    const bestSingleManualBadge =
+        bestSingle?.source_type === "manual"
+            ? '<span class="scout-badge scout-badge-manual ml-1.5">Manual</span>'
+            : "";
+    const bestSingleRoundTripHtml =
+        bestSingle &&
+        bestSingle.round_trip_km !== null &&
+        bestSingle.round_trip_km !== undefined &&
+        bestSingle.round_trip_minutes !== null &&
+        bestSingle.round_trip_minutes !== undefined
+            ? `<div class="tabular-nums text-[11px] text-slate-400">Round-trip: ${Number(bestSingle.round_trip_km).toFixed(1)} km · ~${Math.round(Number(bestSingle.round_trip_minutes))} min</div>`
             : "";
 
     const singleStoreHtml = bestSingle
@@ -260,12 +483,15 @@ export function renderCart() {
                     </span>
                 </div>
                 <div class="flex items-baseline justify-between gap-2">
-                    <div class="min-w-0 flex-1">
-                        <div class="truncate text-sm font-semibold text-slate-100">${escapeHtml(bestSingle.store_name)}</div>
+                    <div class="min-w-0 flex-1 space-y-0.5">
+                        <div class="truncate text-sm font-semibold text-slate-100">${escapeHtml(bestSingle.store_name)}${bestSingleManualBadge}</div>
                         ${renderBranchLocationMeta(bestSingle)}
+                        ${bestSingleRoundTripHtml}
+                        ${renderFeeBreakdown(bestSingle, simMode, "items_subtotal")}
                     </div>
-                    <div class="tabular-nums shrink-0 text-lg font-bold text-slate-50">${formatBrl(bestSingle.total_price)}</div>
+                    <div class="tabular-nums shrink-0 text-lg font-bold text-slate-50">${formatBrl(resolveLandedTotal(bestSingle, "total_price"))}</div>
                 </div>
+                ${renderMinOrderBadge(bestSingle)}
                 ${renderMissingList(bestSingle.missing_items)}
                 ${singleStoreListHtml}
             </div>
@@ -273,14 +499,20 @@ export function renderCart() {
         : "";
 
     const splitGroupsHtml = (split.store_groups || [])
-        .map(
-            (group) => `
+        .map((group) => {
+            const groupManualBadge =
+                group.source_type === "manual"
+                    ? '<span class="scout-badge scout-badge-manual ml-1.5">Manual</span>'
+                    : "";
+            return `
             <div class="min-w-0 rounded-md border border-slate-800 bg-slate-900/70 p-2.5 space-y-1.5">
                 <div class="flex items-center justify-between gap-2 text-xs">
-                    <span class="min-w-0 truncate font-semibold text-emerald-300">${escapeHtml(group.store_name)}</span>
-                    <span class="tabular-nums shrink-0 font-bold text-slate-100">${formatBrl(group.store_subtotal)}</span>
+                    <span class="min-w-0 truncate font-semibold text-emerald-300">${escapeHtml(group.store_name)}${groupManualBadge}</span>
+                    <span class="tabular-nums shrink-0 font-bold text-slate-100">${formatBrl(resolveLandedTotal(group, "store_subtotal"))}</span>
                 </div>
                 ${renderBranchLocationMeta(group)}
+                ${renderFeeBreakdown(group, simMode, "store_subtotal")}
+                ${renderMinOrderBadge(group)}
                 <ul class="space-y-1 text-[11px] text-slate-300">
                     ${(group.items || [])
                         .map((line) => {
@@ -298,10 +530,20 @@ export function renderCart() {
                         .join("")}
                 </ul>
             </div>
-        `
-        )
+        `;
+        })
         .join("");
 
+    const splitLoopHtml =
+        split &&
+        split.total_route_km !== null &&
+        split.total_route_km !== undefined &&
+        split.total_drive_minutes !== null &&
+        split.total_drive_minutes !== undefined
+            ? `<div class="tabular-nums text-[11px] text-slate-400">Loop: ${Number(split.total_route_km).toFixed(1)} km · ~${Math.round(Number(split.total_drive_minutes))} min</div>`
+            : "";
+
+    const splitTotalLabel = simMode === "delivery" ? "Combined delivery total" : "Combined pickup total";
     const splitHtml = `
         <div class="scout-card min-w-0 p-3.5 space-y-2.5 ${sim.recommend_split ? "scout-offer-best" : ""}">
             <div class="flex items-center justify-between gap-2">
@@ -309,19 +551,44 @@ export function renderCart() {
                 <span class="scout-badge scout-badge-instore">${split.store_count} store(s) · ${split.covered_count} item(s)</span>
             </div>
             <div class="flex items-baseline justify-between gap-2">
-                <span class="text-xs text-slate-300">Combined pickup total</span>
-                <span class="tabular-nums text-lg font-bold text-emerald-300">${formatBrl(split.total_price)}</span>
+                <div class="space-y-0.5">
+                    <span class="text-xs text-slate-300">${splitTotalLabel}</span>
+                    ${splitLoopHtml}
+                    ${renderFeeBreakdown(split, simMode, "items_subtotal")}
+                </div>
+                <span class="tabular-nums text-lg font-bold text-emerald-300">${formatBrl(resolveLandedTotal(split, "total_price"))}</span>
             </div>
             <div class="space-y-2">${splitGroupsHtml || '<div class="text-xs text-slate-400">No eligible store offers found.</div>'}</div>
             ${renderMissingList(split.unavailable_items, "Unavailable at all stores")}
         </div>
     `;
 
+    const detourMinutes = sim.extra_detour_minutes ?? split?.extra_detour_minutes ?? null;
+    const detourKm = sim.extra_detour_km ?? split?.extra_detour_km ?? null;
+    const detourCost = sim.extra_detour_cost ?? split?.extra_detour_cost ?? null;
+    const detourKmSuffix =
+        detourKm !== null && detourKm !== undefined ? ` (+${Number(detourKm).toFixed(1)} km)` : "";
+    const detourCostSuffix =
+        detourCost !== null && detourCost !== undefined && Number(detourCost) > 0
+            ? ` (${formatBrl(detourCost)})`
+            : "";
+    const detourHtml =
+        simMode !== "delivery" &&
+        split &&
+        split.store_count > 1 &&
+        detourMinutes !== null &&
+        detourMinutes !== undefined
+            ? `<span class="tabular-nums font-medium">+${Number(detourMinutes)} min detour${detourKmSuffix}${detourCostSuffix}</span>`
+            : "";
+
     resultsEl.innerHTML = `
         <div class="space-y-3">
             <div class="rounded-lg border px-3.5 py-2.5 text-xs ${bannerTone}">
                 <div class="flex flex-wrap items-center justify-between gap-2">
-                    <span class="font-semibold tabular-nums">${savingsText}</span>
+                    <div class="flex flex-wrap items-center gap-2">
+                        <span class="font-semibold tabular-nums">${savingsText}</span>
+                        ${detourHtml}
+                    </div>
                     <span>${bannerNote}</span>
                 </div>
             </div>
@@ -333,6 +600,7 @@ export function renderCart() {
     `;
 
     refreshIcons();
+    renderChecklist();
 }
 
 function renderBranchLocationMeta(branch) {
@@ -340,18 +608,29 @@ function renderBranchLocationMeta(branch) {
     const branchName = branch.pickup_branch_name || "";
     const neighborhood = branch.branch_neighborhood || "";
     const address = branch.branch_address || "";
+    const directionsHref = safeHttpUrl(branch.directions_url);
     const mapsHref = safeHttpUrl(branch.maps_url);
+    const navHref = directionsHref || mapsHref;
+    const navLabel = directionsHref ? "Directions" : "Maps";
     const locationText = [branchName, neighborhood].filter(Boolean).join(" · ");
-    if (!locationText && !mapsHref) {
+    const travelText = formatTravelMeta(branch);
+    if (!locationText && !travelText && !navHref) {
         return "";
     }
-    const mapsHtml = mapsHref
-        ? `<a href="${escapeHtml(mapsHref)}" target="_blank" rel="noopener noreferrer" class="inline-flex shrink-0 items-center gap-1 text-sky-400 hover:text-sky-300 hover:underline" title="${escapeHtml(address || "Open branch in Google Maps")}"><i data-lucide="map-pin" class="h-3 w-3"></i><span>Maps</span></a>`
+    const travelHtml = travelText
+        ? `<span class="tabular-nums shrink-0 text-slate-300">${escapeHtml(travelText)}</span>`
         : "";
+    const navHtml = navHref
+        ? `<a href="${escapeHtml(navHref)}" target="_blank" rel="noopener noreferrer" class="inline-flex shrink-0 items-center gap-1 text-sky-400 hover:text-sky-300 hover:underline" title="${escapeHtml(address || (directionsHref ? "Open driving directions in Google Maps" : "Open branch in Google Maps"))}"><i data-lucide="map-pin" class="h-3 w-3"></i><span>${navLabel}</span></a>`
+        : "";
+    const rightMetaHtml =
+        travelHtml || navHtml
+            ? `<span class="inline-flex shrink-0 items-center gap-2">${travelHtml}${navHtml}</span>`
+            : "";
     return `
         <div class="min-w-0 flex items-center justify-between gap-2 text-[11px] text-slate-400">
             <span class="min-w-0 truncate" title="${escapeHtml(address || locationText)}">${escapeHtml(locationText || "Pickup branch")}</span>
-            ${mapsHtml}
+            ${rightMetaHtml}
         </div>
     `;
 }

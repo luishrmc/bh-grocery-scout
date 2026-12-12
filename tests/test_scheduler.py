@@ -685,3 +685,84 @@ def test_run_watchlist_scrape_batch_error_falls_back_per_sku(
     assert summary["in_stock"] == 1
     assert summary["errors"] == 1
 
+
+def test_run_watchlist_scrape_skips_manual_stores_cleanly(
+    isolated_db_path: Path,
+) -> None:
+    """S1C-6: run_watchlist_scrape skips 'manual' stores without adapter calls or errors."""
+    from backend.database import create_manual_store, delete_product, log_manual_price
+    from backend.scheduler import run_watchlist_scrape
+
+    init_db(isolated_db_path)
+    with get_db(isolated_db_path) as conn:
+        upsert_store_session(
+            conn,
+            store_slug="carrefour",
+            cep="31270110",
+            pickup_point_id="1_100",
+            sales_channel="2",
+        )
+        create_manual_store(
+            conn,
+            name="Sacolão Pampulha",
+            slug="sacolao-pampulha",
+            cep="31270110",
+            latitude=-19.864,
+            longitude=-43.970,
+        )
+        vtex_prod = create_product(conn, name="Arroz 5kg", target_query="arroz 5kg", unit_type="kg")
+        link_sku(
+            conn,
+            product_id=int(vtex_prod["id"]),
+            store_slug="carrefour",
+            sku_id="crf-arroz",
+            title="Arroz 5kg",
+        )
+        manual_prod = log_manual_price(
+            conn,
+            store_slug="sacolao-pampulha",
+            product_name="Tomate Italiano 1kg",
+            price=8.49,
+            unit_type="kg",
+        )
+
+    adapter_calls: list[str] = []
+
+    def tracking_factory(slug: str, base_url: str) -> FakeStoreAdapter:
+        adapter_calls.append(slug)
+        return FakeStoreAdapter(
+            slug,
+            base_url,
+            db_path=isolated_db_path,
+            prices={"crf-arroz": 23.90},
+        )
+
+    summary = asyncio.run(run_watchlist_scrape(adapter_factory=tracking_factory))
+    assert summary == {
+        "status": "ok",
+        "scraped": 1,
+        "in_stock": 1,
+        "errors": 0,
+        "skipped_locked": False,
+    }
+    assert adapter_calls == ["carrefour"]
+
+    with get_db(isolated_db_path) as conn:
+        watchlist = {p["id"]: p for p in list_watchlist(conn)}
+        assert watchlist[vtex_prod["id"]]["sku_links"][0]["latest_price"]["price"] == pytest.approx(23.90)
+        assert watchlist[manual_prod["id"]]["sku_links"][0]["latest_price"]["price"] == pytest.approx(8.49)
+
+        # Remove VTEX product -> manual-only watchlist must skip cleanly with 0 errors and 0 adapter calls
+        delete_product(conn, int(vtex_prod["id"]))
+
+    adapter_calls.clear()
+    manual_only_summary = asyncio.run(run_watchlist_scrape(adapter_factory=tracking_factory))
+    assert manual_only_summary == {
+        "status": "ok",
+        "scraped": 0,
+        "in_stock": 0,
+        "errors": 0,
+        "skipped_locked": False,
+    }
+    assert adapter_calls == []
+

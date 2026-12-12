@@ -1,17 +1,22 @@
 # Module Digest: `frontend`
 
 ## Sources
-  - frontend/index.html sha256=1a3b38b2cb26452b1668c77f6b8eaa189c6ec8e34337847f325d08d21ac64d3c
-  - frontend/styles.css sha256=ac7546f87feb3bb4f999adf34befe4a96289f5223416359354192c40008b6ad2
-  - frontend/js/api.js sha256=ab53584cbb1bb4ce47c6413eaf0f687b1578835a7eb6484ee38aed7246015a00
-  - frontend/js/state.js sha256=c0e7fe8d9f4eb6dd5c2c5b60c253c27b5ff153ec21104507a7cef9b07f263723
-  - frontend/js/search.js sha256=da05a003edb60359f6ea5dd95495f00e40c3632c67bd17f6e21086c71e61c6b7
+  - frontend/index.html sha256=82679203122bef21673bcef765896e02b1c8ea2b508556d2063fbdead49b61f7
+  - frontend/styles.css sha256=02cacae36f8bca35c04f61f1f05ba615eaf750a2989566aad6a117d553777e11
+  - frontend/js/api.js sha256=55cb1909ee83e7f0fe86d083db9e6d40bf5ce60e083ff423b226049478e197f3
+  - frontend/js/state.js sha256=053f6d3555f61837700494a31c6e365d2238226e1e9aa5a2806ebde203d9af11
+  - frontend/js/ui-select.js sha256=fdd25bab2f8ca1214ed04253029bbb114994e42a4aa4e786d5f13ee0329bdac8
+  - frontend/js/search.js sha256=9f7139c82cc7231b1c36d5a782b598c63f483fce1e478b47bbf352f7ca3edbb2
+  - frontend/js/grocery-list.js sha256=42d22cb3b455f5e8b0a5879badedd49ddbf0d9d087235df33e35ac8c21622fe9
+  - frontend/js/checklist.js sha256=e59d03eefb48c8f839fa0fdb925d797ea1554621ca441a18798be5e8da5afd1d
   - frontend/js/charts.js sha256=a920b7279eab9df16c697fa954f8387a3b2f6767dbe28cfb482e1cfcf91e47d6
-  - frontend/js/cart.js sha256=f24c51b0e3ea77f69ba8af0f954fa150ce70d799a0ca8500ac745d86a19a83c2
-  - frontend/js/dashboard.js sha256=f3b2dcfb81988bac55c102ca0676c2d0b4095bd1620ddfdaad50b4c7869c076b
+  - frontend/js/cart.js sha256=770ae619601ff2c7fb31fa3d9ce98ece7b32c5dffca324fc7456a8e0ed2b1af0
+  - frontend/js/dashboard.js sha256=c3fca16f668b77a427aaaf2d136b0397038c38f03c8d480842b3da8392b7b37a
 ## Summary
-- Zero-build dark-mode ES module dashboard (`--scout-surface`, `--scout-border`, `--scout-accent`, `--scout-wholesale`, `.scout-badge-wholesale`, `.scout-table-wrap`, `tabular-nums`, `autocomplete="off"`, zero `<datalist>`).
-- `api.js` / `state.js`: relative `/api/...` `apiFetch(path, options)` (forwards `AbortSignal`), `searchProducts(..., { signal, refresh })`, reactive state store (`state.search.cep` synced with `state.cep`), BRL/unit-price formatters, and XSS-safe URL/HTML escaping (`escapeHtml`, `safeHttpUrl`).
-- `search.js`: dynamic N-store filter pills (plus `"All Stores"` reset), `abortActiveSearch()` + `AbortController`/sequence-counter cancellation for superseded `/api/search` requests and store/in-store filter toggles (ignoring `AbortError` cleanly), `CEP` display & `onSearched` session-badge refresh callback, shelf-presence + wholesale tier badges, and one-click `/api/watchlist/pin`.
-- `dashboard.js` / `charts.js`: exported `renderSessionBadges()` with `pickup_branch_name`, `branch_neighborhood`, `branch_address` tooltip, and sanitized `maps_url` Maps link; `refreshSessions()` on search/scrape; dense watchlist comparison table (`/api/watchlist/compare`) with best-offer-per-store selection, 30-day low & wholesale badges, `/api/scrape/run` trigger, and in-place Chart.js 4.4.7 trend panel (`chart.update('none')`).
-- `cart.js`: Click & Collect split-cart simulator (`/api/cart/simulate`) comparing `single_store_options` vs. optimal multi-store split with DRY `renderBranchLocationMeta(branch)` (branch, neighborhood, address tooltip, sanitized Maps link), `.scout-badge-wholesale` line badges, `in_store_only`, and `use_wholesale` toggles.
+- Zero-build dark-mode ES module dashboard (`--scout-surface`, `--scout-border`, `--scout-accent`, `--scout-wholesale`, `.scout-badge-wholesale`, `.scout-badge-aisle`, `.scout-badge-unit-value`, `.scout-badge-pack-variance`, `.scout-badge-min-order`, `.scout-checklist-item`, `.scout-select*`, `.scout-table-wrap`, `tabular-nums`, `autocomplete="off"`, zero `<datalist>`, zero native `<select>`).
+- `ui-select.js`: accessible custom ARIA combobox/listbox (`renderSelectHtml`, `mountSelect`, `attachSelectContainer`, `getSelectValue`, `setSelectValue`, `openSelect`, `closeSelect`, `closeAllSelects`, `handleSelectKeydown`, `initSelectDelegation`) supporting keyboard `ArrowUp`/`ArrowDown`/`Home`/`End`/`Enter`/`Space`/`Escape`/`Tab` navigation and outside-click dismissal.
+- `api.js` / `state.js`: relative `/api/...` `apiFetch(path, options)` (forwards `AbortSignal`), `updateWatchlistProduct`, `/api/grocery-list` CRUD wrappers, `/api/settings` (`transport_cost_per_km`), `/api/stores` + `PATCH /api/stores/{slug}/rules` (`getStores`, `updateStoreRules`), `simulateCart` (`fulfillment_mode`, `include_transport_cost`), `exportCartCsv` (`POST /api/cart/export-csv`), `/api/stores/manual` + `/api/watchlist/manual-price` wrappers, `AISLE_CATEGORIES`, `normalizeFilterText`, `formatTravelMeta`, `formatHomeOriginLabel`, `localTodayIso`, `loadChecklistChecks`/`saveChecklistChecks`, `state.settings`, `state.search`, `state.groceryList`, `state.cart`, and `state.checklist`.
+- `search.js`: `SEARCH_SORT_OPTIONS` + `getVisibleSearchResults()` supporting 5 client-side sort modes (`in_store_first`, `unit_price_asc`, `price_asc`, `wholesale_asc`, `store_name_asc`), wholesale/text/store/in-store filters, cache-first store/in-store narrowing over `lastFetchMeta` (0 extra fetches) while preserving `AbortController` cancellation, `renderStorePills()` excluding `source_type === "manual"` stores, `#search-linking-hint`, and `(store_slug, sku_id)`-keyed pinning with custom `ui-select` pickers.
+- `grocery-list.js`: `#grocery-list-panel` grouped in canonical `AISLE_CATEGORIES` order with aisle filter pills, inline quantity/aisle/watchlist-link updates, `"Search Deals"` linking, and `buildSimulatePayloadFromGroceryList()` / `simulateFullList()` integration into `cart.js`.
+- `checklist.js`: `#checklist-section` mobile-friendly (`min-h-[48px]`) In-Store Shopping Checklist grouped by `Store (address, travel meta & Google Maps link) -> canonical Aisle Category`, persisting tap-to-check state to `localStorage` (`bh_scout_checklist_v1`) with live checked vs. remaining item count & BRL subtotal counters (`#checklist-counters`) and `#checklist-clear-checks-btn`.
+- `dashboard.js` / `charts.js` / `cart.js` / `styles.css`: `Different Pack Size` & `Best Unit Value` badges in `#compare-tbody`, `#home-transport-cost-input` in `#home-settings-modal`, `#store-rules-modal` (`PATCH /api/stores/{slug}/rules` + inline `[data-store-rules-trigger]` buttons), `#cart-fulfillment-container` (`Pickup` vs `Home Delivery` `ui-select`) + `#cart-include-transport` toggle + landed-cost/fee breakdowns + `.scout-badge-min-order` shortfall warnings + `"Export CSV"` download (`#cart-export-csv-btn`), `#manual-store-modal`/`#manual-price-modal`, travel/detour links, and in-place Chart.js 4.4.7 trend panel (`chart.update('none')`).

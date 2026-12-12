@@ -159,6 +159,13 @@ async def run_watchlist_scrape(
             session_rows = list_store_sessions(conn)
             stores = list_stores(conn)
 
+        stores_by_slug: dict[str, dict[str, Any]] = {str(s["slug"]): s for s in stores}
+        sku_links = [
+            link
+            for link in sku_links
+            if link.get("source_type") != "manual"
+            and stores_by_slug.get(str(link["store_slug"]), {}).get("source_type") != "manual"
+        ]
         if not sku_links:
             return {
                 "status": "ok",
@@ -169,9 +176,11 @@ async def run_watchlist_scrape(
             }
 
         sessions_by_slug: dict[str, StoreSessionConfig] = {
-            str(row["store_slug"]): _session_from_row(row) for row in session_rows
+            str(row["store_slug"]): _session_from_row(row)
+            for row in session_rows
+            if row.get("source_type") != "manual"
+            and stores_by_slug.get(str(row["store_slug"]), {}).get("source_type") != "manual"
         }
-        stores_by_slug: dict[str, dict[str, Any]] = {str(s["slug"]): s for s in stores}
         needed_slugs = {str(link["store_slug"]) for link in sku_links}
 
         use_shared_pool = (

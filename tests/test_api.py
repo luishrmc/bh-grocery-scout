@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from backend.database import get_db, upsert_price_history
@@ -1451,3 +1452,1392 @@ def test_search_cache_ttl_lru_refresh_and_session_invalidation(
             assert len(calls) == 66
     finally:
         app.dependency_overrides.clear()
+
+
+def test_watchlist_aisle_categories_and_patch_endpoint() -> None:
+    """S1C-5: All 8 canonical aisle categories round-trip across watchlist, pin, patch, compare, and history."""
+    from backend.models import AISLE_CATEGORIES
+
+    assert AISLE_CATEGORIES == (
+        "Mercearia & Grãos",
+        "Açougue & Peixaria",
+        "Frios & Laticínios",
+        "Hortifrúti",
+        "Padaria & Matinais",
+        "Bebidas",
+        "Limpeza",
+        "Higiene & Perfumaria",
+    )
+
+    with TestClient(app) as client:
+        # 1. Invalid category and blank/whitespace name -> 422
+        assert (
+            client.post(
+                "/api/watchlist",
+                json={"name": "   ", "target_query": "arroz", "category": "Bebidas"},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/api/watchlist",
+                json={"name": "Arroz", "target_query": "   ", "category": "Bebidas"},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/api/watchlist",
+                json={"name": "Arroz", "target_query": "arroz", "category": "Eletrônicos"},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/api/watchlist/pin",
+                json={
+                    "category": "Bazar",
+                    "sku": {"store_slug": "carrefour", "sku_id": "x-1", "title": "Item"},
+                },
+            ).status_code
+            == 422
+        )
+
+        # 2. Create with whitespace-padded fields + category, verify round-trip in compare & history
+        created_resp = client.post(
+            "/api/watchlist",
+            json={
+                "name": "  Picanha Bovina 1kg  ",
+                "target_query": "  picanha 1kg  ",
+                "unit_type": "kg",
+                "category": "  Açougue & Peixaria  ",
+                "sku_links": [
+                    {"store_slug": "carrefour", "sku_id": "pic-1", "title": "Picanha Bovina 1kg"}
+                ],
+            },
+        )
+        assert created_resp.status_code == 201
+        created = created_resp.json()
+        pid = created["id"]
+        assert created["name"] == "Picanha Bovina 1kg"
+        assert created["target_query"] == "picanha 1kg"
+        assert created["category"] == "Açougue & Peixaria"
+
+        # 3. Round-trip every canonical aisle category through PATCH /api/watchlist/{product_id}
+        for aisle in AISLE_CATEGORIES:
+            patch_resp = client.patch(f"/api/watchlist/{pid}", json={"category": aisle})
+            assert patch_resp.status_code == 200
+            assert patch_resp.json()["category"] == aisle
+
+        compare = client.get("/api/watchlist/compare").json()
+        assert compare["products"][0]["category"] == AISLE_CATEGORIES[-1]
+        history = client.get(f"/api/products/{pid}/history").json()
+        assert history["category"] == AISLE_CATEGORIES[-1]
+
+        # 4. Pin onto existing product does not overwrite assigned category
+        pin_existing = client.post(
+            "/api/watchlist/pin",
+            json={
+                "product_id": pid,
+                "category": "Bebidas",
+                "sku": {"store_slug": "supernosso", "sku_id": "pic-2", "title": "Picanha 1kg"},
+            },
+        )
+        assert pin_existing.status_code == 201
+        assert pin_existing.json()["category"] == AISLE_CATEGORIES[-1]
+
+        # 5. Pin new product sets category, and pin onto legacy uncategorized product fills NULL category
+        pin_new = client.post(
+            "/api/watchlist/pin",
+            json={
+                "name": "Suco de Laranja 1L",
+                "category": "Bebidas",
+                "sku": {"store_slug": "carrefour", "sku_id": "suco-1", "title": "Suco 1L"},
+            },
+        )
+        assert pin_new.status_code == 201
+        assert pin_new.json()["category"] == "Bebidas"
+
+        legacy_uncat = client.post(
+            "/api/watchlist",
+            json={"name": "Tomate Italiano", "target_query": "tomate", "category": ""},
+        ).json()
+        assert legacy_uncat["category"] is None
+
+        fill_uncat = client.post(
+            "/api/watchlist/pin",
+            json={
+                "product_id": legacy_uncat["id"],
+                "category": "Hortifrúti",
+                "sku": {"store_slug": "carrefour", "sku_id": "tom-1", "title": "Tomate 1kg"},
+            },
+        )
+        assert fill_uncat.status_code == 201
+        assert fill_uncat.json()["category"] == "Hortifrúti"
+
+        # 6. PATCH validation (null name/target_query, blank name, unknown category) and 404
+        assert client.patch(f"/api/watchlist/{pid}", json={"name": None}).status_code == 422
+        assert client.patch(f"/api/watchlist/{pid}", json={"target_query": None}).status_code == 422
+        assert client.patch(f"/api/watchlist/{pid}", json={"name": "   "}).status_code == 422
+        assert client.patch(f"/api/watchlist/{pid}", json={"category": "Invalid"}).status_code == 422
+        assert client.patch("/api/watchlist/99999", json={"category": "Bebidas"}).status_code == 404
+
+        # 7. PATCH clearing category via "" and null
+        cleared = client.patch(
+            f"/api/watchlist/{pid}",
+            json={"name": "  Sabão Líquido  ", "unit_type": "L", "category": ""},
+        )
+        assert cleared.status_code == 200
+        assert cleared.json()["name"] == "Sabão Líquido"
+        assert cleared.json()["unit_type"] == "L"
+        assert cleared.json()["category"] is None
+
+        re_set = client.patch(f"/api/watchlist/{pid}", json={"category": "Limpeza"})
+        assert re_set.status_code == 200 and re_set.json()["category"] == "Limpeza"
+        cleared_null = client.patch(f"/api/watchlist/{pid}", json={"category": None})
+        assert cleared_null.status_code == 200
+        assert cleared_null.json()["category"] is None
+
+
+def test_grocery_list_crud_validation_and_on_delete_set_null() -> None:
+    """S1C-5: GET/POST/PATCH/DELETE /api/grocery-list validation, 404s, ordering, and ON DELETE SET NULL."""
+    with TestClient(app) as client:
+        assert client.get("/api/grocery-list").json() == []
+
+        # Create a categorized watchlist product and an uncategorized one
+        p_bebida = client.post(
+            "/api/watchlist",
+            json={
+                "name": "Água Mineral 1,5L",
+                "target_query": "agua mineral 1.5l",
+                "unit_type": "L",
+                "category": "Bebidas",
+            },
+        ).json()
+        p_uncat = client.post(
+            "/api/watchlist",
+            json={"name": "Pão de Forma", "target_query": "pao de forma"},
+        ).json()
+
+        # 1. POST validation errors (422) and unknown product_id (404)
+        assert client.post("/api/grocery-list", json={"name": "   "}).status_code == 422
+        assert (
+            client.post(
+                "/api/grocery-list",
+                json={"name": "Água", "category": "Não Existe"},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post("/api/grocery-list", json={"name": "Água", "quantity": 0}).status_code
+            == 422
+        )
+        assert (
+            client.post("/api/grocery-list", json={"name": "Água", "quantity": 100}).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/api/grocery-list",
+                json={"name": "Água", "notes": "x" * 301},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/api/grocery-list",
+                json={"name": "Água", "product_id": 99999},
+            ).status_code
+            == 404
+        )
+
+        # 2. POST unlinked defaults to Mercearia & Grãos; empty notes coerced to None
+        r1 = client.post(
+            "/api/grocery-list",
+            json={"name": "  Feijão Carioca 1kg  ", "notes": "   "},
+        )
+        assert r1.status_code == 201
+        item1 = r1.json()
+        assert item1["name"] == "Feijão Carioca 1kg"
+        assert item1["category"] == "Mercearia & Grãos"
+        assert item1["quantity"] == 1
+        assert item1["checked"] is False
+        assert item1["notes"] is None
+        assert item1["product_id"] is None
+
+        # 3. POST linked without category (or empty string) inherits product.category and hydrates metadata
+        r2 = client.post(
+            "/api/grocery-list",
+            json={
+                "name": "Água sem gás",
+                "category": "",
+                "product_id": p_bebida["id"],
+                "quantity": 6,
+                "notes": "  Sem gás  ",
+            },
+        )
+        assert r2.status_code == 201
+        item2 = r2.json()
+        assert item2["category"] == "Bebidas"
+        assert item2["quantity"] == 6
+        assert item2["product_id"] == p_bebida["id"]
+        assert item2["product_name"] == "Água Mineral 1,5L"
+        assert item2["product_target_query"] == "agua mineral 1.5l"
+        assert item2["notes"] == "Sem gás"
+
+        # 4. POST linked with explicit category overrides product category
+        r3 = client.post(
+            "/api/grocery-list",
+            json={
+                "name": "Pão Integral",
+                "category": "Padaria & Matinais",
+                "product_id": p_uncat["id"],
+            },
+        )
+        assert r3.status_code == 201
+        item3 = r3.json()
+        assert item3["category"] == "Padaria & Matinais"
+
+        # 5. PATCH validation: reject null/empty on non-nullable fields, 404 on unknown item/product
+        for bad_patch in (
+            {"name": None},
+            {"name": "   "},
+            {"category": None},
+            {"category": ""},
+            {"category": "Desconhecida"},
+            {"quantity": None},
+            {"quantity": 0},
+            {"quantity": 100},
+            {"checked": None},
+        ):
+            assert (
+                client.patch(f"/api/grocery-list/{item1['id']}", json=bad_patch).status_code
+                == 422
+            )
+
+        assert client.patch("/api/grocery-list/99999", json={"checked": True}).status_code == 404
+        assert (
+            client.patch(f"/api/grocery-list/{item1['id']}", json={"product_id": 99999}).status_code
+            == 404
+        )
+
+        # 6. PATCH partial updates & ordering (unchecked first, then id)
+        patched1 = client.patch(
+            f"/api/grocery-list/{item1['id']}",
+            json={"checked": True, "quantity": 2, "category": "Hortifrúti", "notes": "Comprado"},
+        )
+        assert patched1.status_code == 200
+        p1_data = patched1.json()
+        assert p1_data["checked"] is True
+        assert p1_data["quantity"] == 2
+        assert p1_data["category"] == "Hortifrúti"
+        assert p1_data["notes"] == "Comprado"
+
+        # Clear notes via empty string and unlink via explicit product_id: null, then re-link
+        patched3 = client.patch(
+            f"/api/grocery-list/{item3['id']}",
+            json={"product_id": None, "notes": ""},
+        )
+        assert patched3.status_code == 200
+        assert patched3.json()["product_id"] is None
+        assert patched3.json()["product_name"] is None
+        assert patched3.json()["notes"] is None
+
+        relinked3 = client.patch(
+            f"/api/grocery-list/{item3['id']}",
+            json={"product_id": p_uncat["id"]},
+        )
+        assert relinked3.status_code == 200
+        assert relinked3.json()["product_id"] == p_uncat["id"]
+        assert relinked3.json()["product_name"] == "Pão de Forma"
+        assert relinked3.json()["product_target_query"] == "pao de forma"
+
+        listed = client.get("/api/grocery-list").json()
+        # item2 (unchecked), item3 (unchecked), item1 (checked)
+        assert [i["id"] for i in listed] == [item2["id"], item3["id"], item1["id"]]
+
+        # 7. Deleting linked watchlist product triggers ON DELETE SET NULL on grocery_list
+        assert client.delete(f"/api/watchlist/{p_bebida['id']}").status_code == 204
+        listed_after_del = client.get("/api/grocery-list").json()
+        item2_after = next(i for i in listed_after_del if i["id"] == item2["id"])
+        assert item2_after["product_id"] is None
+        assert item2_after["product_name"] is None
+        assert item2_after["product_target_query"] is None
+        assert item2_after["category"] == "Bebidas"
+
+        # 8. DELETE grocery list item returns 204 then 404
+        assert client.delete(f"/api/grocery-list/{item1['id']}").status_code == 204
+        assert client.delete(f"/api/grocery-list/{item1['id']}").status_code == 404
+        assert client.delete("/api/grocery-list/99999").status_code == 404
+
+
+def test_travel_geometry_helpers_and_loop_solver() -> None:
+    """S1C-6: Pure Haversine, road-adjusted distance, drive time, directions URL, and loop solver."""
+    from backend.models import (
+        build_directions_url,
+        compute_optimal_loop_km,
+        estimate_drive_minutes,
+        haversine_km,
+        road_distance_km,
+    )
+
+    # Zero-distance & missing coordinate boundaries
+    assert road_distance_km(None, -43.9721, -19.8659, -43.9721) is None
+    assert road_distance_km(0.0, 0.0, -19.8659, -43.9721) is None
+    assert road_distance_km(-19.8659, -43.9721, -19.8659, -43.9721) == 0.0
+    assert estimate_drive_minutes(None) is None
+    assert estimate_drive_minutes(0.0) == 0
+    assert estimate_drive_minutes(0.1) == 1
+    assert estimate_drive_minutes(14.0) == 30
+
+    assert build_directions_url(None, -43.9721, -19.8654, -43.9632) is None
+    assert (
+        build_directions_url(-19.8659, -43.9721, -19.8654, -43.9632)
+        == "https://www.google.com/maps/dir/?api=1&origin=-19.8659,-43.9721&destination=-19.8654,-43.9632&travelmode=driving"
+    )
+
+    # Pampulha origin -> Savassi (~8.78 km great-circle * 1.25 ~ 10.98 km)
+    straight = haversine_km(-19.8659, -43.9721, -19.9367, -43.9347)
+    assert 8.5 < straight < 9.1
+    road = road_distance_km(-19.8659, -43.9721, -19.9367, -43.9347)
+    assert road == round(straight * 1.25, 2)
+
+    # Loop solver: 0 stops -> 0.0, <=7 permutations, >7 nearest-neighbor greedy
+    assert compute_optimal_loop_km(-19.8659, -43.9721, []) == 0.0
+    two_stops = compute_optimal_loop_km(
+        -19.8659,
+        -43.9721,
+        [(-19.8654, -43.9632), (-19.9367, -43.9347)],
+    )
+    assert two_stops > 20.0
+    many_stops = [(-19.86 - i * 0.005, -43.97 - i * 0.005) for i in range(9)]
+    greedy_loop = compute_optimal_loop_km(-19.8659, -43.9721, many_stops)
+    assert greedy_loop > 0.0
+
+
+def test_settings_get_put_and_validation() -> None:
+    """S1C-6: GET/PUT /api/settings manages singleton home origin with partial updates and 422 checks."""
+    with TestClient(app) as client:
+        get_resp = client.get("/api/settings")
+        assert get_resp.status_code == 200
+        defaults = get_resp.json()
+        assert defaults["id"] == 1
+        assert defaults["home_address"] == "R. Barão de Nepomuceno, 38, Belo Horizonte - MG"
+        assert defaults["cep"] == "31270110"
+        assert defaults["home_lat"] == -19.8659
+        assert defaults["home_lng"] == -43.9721
+        assert defaults["updated_at"]
+
+        # Partial update normalizes CEP & strips address while preserving coordinates
+        partial = client.put(
+            "/api/settings",
+            json={"home_address": "  Av. Afonso Pena, 1500  ", "cep": "30130-005"},
+        )
+        assert partial.status_code == 200
+        p_data = partial.json()
+        assert p_data["home_address"] == "Av. Afonso Pena, 1500"
+        assert p_data["cep"] == "30130005"
+        assert p_data["home_lat"] == -19.8659
+        assert p_data["home_lng"] == -43.9721
+
+        # Full coordinate update
+        full = client.put(
+            "/api/settings",
+            json={
+                "home_address": "Rua Pernambuco, 1000, Savassi - BH",
+                "cep": "30130151",
+                "home_lat": -19.9367,
+                "home_lng": -43.9347,
+            },
+        )
+        assert full.status_code == 200
+        assert full.json()["home_lat"] == -19.9367
+        assert full.json()["home_lng"] == -43.9347
+
+        # Validation rejections -> 422
+        for bad_payload in (
+            {"home_address": "   "},
+            {"home_address": None},
+            {"cep": None},
+            {"home_lat": None},
+            {"home_lng": None},
+            {"cep": "1234567"},
+            {"cep": "123456789"},
+            {"cep": "abcdefgh"},
+            {"home_lat": 0.0, "home_lng": 0.0},
+            {"home_lat": 91.0, "home_lng": -43.9},
+        ):
+            assert client.put("/api/settings", json=bad_payload).status_code == 422
+
+
+def test_travel_metrics_and_split_cart_detour_math() -> None:
+    """S1C-6: Travel metrics propagate to sessions, compare, and split-cart detour; settings recalc dynamically."""
+    from backend.database import local_today
+
+    today = local_today()
+    with TestClient(app) as client:
+        # Carrefour (Pampulha), Supernosso (Savassi), Atacadão (no coords)
+        crf_sess = client.put(
+            "/api/stores/sessions/carrefour",
+            json={
+                "cep": "31270110",
+                "pickup_point_id": "1_301",
+                "pickup_branch_name": "Carrefour Pampulha",
+                "latitude": -19.8654,
+                "longitude": -43.9632,
+            },
+        )
+        assert crf_sess.status_code == 200
+        crf_data = crf_sess.json()
+        assert crf_data["distance_km"] == 1.17
+        assert crf_data["drive_minutes"] == 3
+        assert (
+            crf_data["directions_url"]
+            == "https://www.google.com/maps/dir/?api=1&origin=-19.8659,-43.9721&destination=-19.8654,-43.9632&travelmode=driving"
+        )
+
+        sn_sess = client.put(
+            "/api/stores/sessions/supernosso",
+            json={
+                "cep": "31270110",
+                "pickup_point_id": "sn_savassi",
+                "pickup_branch_name": "Supernosso Savassi",
+                "latitude": -19.9367,
+                "longitude": -43.9347,
+            },
+        )
+        assert sn_sess.status_code == 200
+        sn_data = sn_sess.json()
+        assert sn_data["distance_km"] > 10.0
+        assert sn_data["drive_minutes"] >= 20
+
+        atc_sess = client.put(
+            "/api/stores/sessions/atacadao",
+            json={"cep": "31270110", "pickup_point_id": "atc_1"},
+        )
+        assert atc_sess.status_code == 200
+        assert atc_sess.json()["distance_km"] is None
+        assert atc_sess.json()["directions_url"] is None
+
+        # Pin 3 products: P1 cheaper at Carrefour, P2 cheaper at Supernosso, P3 only at Atacadão
+        p1 = client.post(
+            "/api/watchlist/pin",
+            json={
+                "name": "Arroz 5kg",
+                "sku": {
+                    "store_slug": "carrefour",
+                    "sku_id": "crf-arroz",
+                    "title": "Arroz 5kg",
+                    "in_stock": True,
+                    "price": 19.90,
+                    "in_store_now": True,
+                    "scraped_date": today,
+                },
+            },
+        ).json()
+        client.post(
+            "/api/watchlist/pin",
+            json={
+                "product_id": p1["id"],
+                "sku": {
+                    "store_slug": "supernosso",
+                    "sku_id": "sn-arroz",
+                    "title": "Arroz 5kg",
+                    "in_stock": True,
+                    "price": 24.90,
+                    "in_store_now": True,
+                    "scraped_date": today,
+                },
+            },
+        )
+        p2 = client.post(
+            "/api/watchlist/pin",
+            json={
+                "name": "Café 500g",
+                "sku": {
+                    "store_slug": "carrefour",
+                    "sku_id": "crf-cafe",
+                    "title": "Café 500g",
+                    "in_stock": True,
+                    "price": 18.90,
+                    "in_store_now": True,
+                    "scraped_date": today,
+                },
+            },
+        ).json()
+        client.post(
+            "/api/watchlist/pin",
+            json={
+                "product_id": p2["id"],
+                "sku": {
+                    "store_slug": "supernosso",
+                    "sku_id": "sn-cafe",
+                    "title": "Café 500g",
+                    "in_stock": True,
+                    "price": 12.90,
+                    "in_store_now": True,
+                    "scraped_date": today,
+                },
+            },
+        )
+        p3 = client.post(
+            "/api/watchlist/pin",
+            json={
+                "name": "Açúcar 5kg",
+                "sku": {
+                    "store_slug": "atacadao",
+                    "sku_id": "atc-acucar",
+                    "title": "Açúcar 5kg",
+                    "in_stock": True,
+                    "price": 16.00,
+                    "in_store_now": True,
+                    "scraped_date": today,
+                },
+            },
+        ).json()
+
+        # Verify compare travel metrics
+        compare = client.get("/api/watchlist/compare").json()
+        p1_offers = {o["store_slug"]: o for o in compare["products"][0]["offers"]}
+        assert p1_offers["carrefour"]["distance_km"] == 1.17
+        assert p1_offers["carrefour"]["drive_minutes"] == 3
+        assert p1_offers["carrefour"]["directions_url"].startswith("https://www.google.com/maps/dir/")
+        p3_offer = compare["products"][2]["offers"][0]
+        assert p3_offer["distance_km"] is None
+        assert p3_offer["drive_minutes"] is None
+
+        # Simulate 2-stop split cart (P1 at Carrefour, P2 at Supernosso)
+        sim_2 = client.post(
+            "/api/cart/simulate",
+            json={"items": [{"product_id": p1["id"], "quantity": 1}, {"product_id": p2["id"], "quantity": 1}]},
+        ).json()
+        assert sim_2["optimal_split"]["store_count"] == 2
+        best_single = sim_2["best_single_store"]
+        assert best_single["round_trip_km"] == round(2.0 * best_single["distance_km"], 2)
+        assert best_single["round_trip_minutes"] >= 1
+        split = sim_2["optimal_split"]
+        assert split["total_route_km"] > best_single["round_trip_km"]
+        assert split["total_drive_minutes"] > best_single["round_trip_minutes"]
+        assert split["extra_detour_km"] == round(split["total_route_km"] - best_single["round_trip_km"], 2)
+        assert split["extra_detour_minutes"] == split["total_drive_minutes"] - best_single["round_trip_minutes"]
+        assert sim_2["extra_detour_km"] == split["extra_detour_km"]
+        assert sim_2["extra_detour_minutes"] == split["extra_detour_minutes"]
+
+        # Adding P3 (missing coords at Atacadão) keeps route/detour metrics gracefully None
+        sim_3 = client.post(
+            "/api/cart/simulate",
+            json={
+                "items": [
+                    {"product_id": p1["id"], "quantity": 1},
+                    {"product_id": p2["id"], "quantity": 1},
+                    {"product_id": p3["id"], "quantity": 1},
+                ]
+            },
+        ).json()
+        assert sim_3["optimal_split"]["total_route_km"] is None
+        assert sim_3["optimal_split"]["extra_detour_km"] is None
+        assert sim_3["extra_detour_km"] is None
+
+        # Updating home origin to Savassi recalculates travel metrics dynamically
+        client.put(
+            "/api/settings",
+            json={"home_address": "Savassi", "cep": "30130151", "home_lat": -19.9367, "home_lng": -43.9347},
+        )
+        sessions_after = {s["store_slug"]: s for s in client.get("/api/stores/sessions").json()}
+        assert sessions_after["supernosso"]["distance_km"] == 0.0
+        assert sessions_after["supernosso"]["drive_minutes"] == 0
+        assert "origin=-19.9367,-43.9347" in sessions_after["carrefour"]["directions_url"]
+
+
+def test_manual_stores_search_isolation_and_manual_price_flow() -> None:
+    """S1C-6: Manual store creation, CEP preservation, search exclusion, manual-price logging & cart integration."""
+    from datetime import date, timedelta
+
+    from backend.database import local_today
+    from backend.main import get_adapter_factory
+    from backend.scrapers.base import CatalogCandidate, PickupQuote, StoreSessionConfig
+
+    today = date.fromisoformat(local_today())
+    stale_date = (today - timedelta(days=15)).isoformat()
+    today_str = today.isoformat()
+
+    searched_slugs: list[str] = []
+
+    class TrackingSearchAdapter:
+        def __init__(self, slug: str, base_url: str) -> None:
+            self.slug = slug
+            self.base_url = base_url
+
+        async def resolve_pickup_session(
+            self, cep: str, pickup_point_id: str | None = None
+        ) -> StoreSessionConfig:
+            return StoreSessionConfig(
+                store_slug=self.slug,
+                base_url=self.base_url,
+                cep=cep,
+                pickup_point_id=f"{self.slug}-pp",
+                pickup_branch_name=f"{self.slug.title()} BH",
+            )
+
+        async def search_catalog(
+            self, query: str, session: StoreSessionConfig, limit: int = 10
+        ) -> list[CatalogCandidate]:
+            searched_slugs.append(self.slug)
+            return []
+
+        async def quote_pickup(
+            self, candidate: CatalogCandidate, session: StoreSessionConfig, quantity: int = 1
+        ) -> PickupQuote:
+            raise AssertionError("No candidates to quote")
+
+    app.dependency_overrides[get_adapter_factory] = lambda: TrackingSearchAdapter
+    try:
+        with TestClient(app) as client:
+            # Validation errors -> 422
+            assert (
+                client.post(
+                    "/api/stores/manual",
+                    json={"name": "Sacolão", "latitude": -19.86},
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    "/api/stores/manual",
+                    json={"name": "Sacolão", "latitude": 0.0, "longitude": 0.0},
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    "/api/stores/manual",
+                    json={"name": "Sacolão", "cep": "123"},
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    "/api/stores/manual",
+                    json={"name": "Sacolão", "slug": "Invalid Slug!"},
+                ).status_code
+                == 422
+            )
+
+            # Create manual neighborhood market -> 201
+            create_resp = client.post(
+                "/api/stores/manual",
+                json={
+                    "name": "Sacolão da Praça",
+                    "slug": "sacolao-praca",
+                    "branch_name": "Sacolão Pampulha",
+                    "branch_address": "Rua das Flores, 50",
+                    "branch_neighborhood": "Jaraguá",
+                    "cep": "31270-110",
+                    "latitude": -19.8620,
+                    "longitude": -43.9680,
+                },
+            )
+            assert create_resp.status_code == 201
+            manual_sess = create_resp.json()
+            assert manual_sess["store_slug"] == "sacolao-praca"
+            assert manual_sess["source_type"] == "manual"
+            assert manual_sess["pickup_point_id"] == "manual:sacolao-praca"
+            assert manual_sess["distance_km"] is not None
+            assert manual_sess["drive_minutes"] is not None
+            assert manual_sess["directions_url"].startswith("https://www.google.com/maps/dir/")
+
+            # Duplicate explicit slug -> 409 Conflict
+            assert (
+                client.post(
+                    "/api/stores/manual",
+                    json={"name": "Outro", "slug": "sacolao-praca"},
+                ).status_code
+                == 409
+            )
+
+            # GET /api/health exposes source_type = 'manual'
+            health_stores = {s["slug"]: s for s in client.get("/api/health").json()["stores"]}
+            assert health_stores["sacolao-praca"]["source_type"] == "manual"
+
+            # PUT /api/stores/sessions/{manual_slug} with new CEP preserves branch metadata & coords
+            cep_put = client.put(
+                "/api/stores/sessions/sacolao-praca",
+                json={"cep": "30140071"},
+            )
+            assert cep_put.status_code == 200
+            cep_data = cep_put.json()
+            assert cep_data["cep"] == "30140071"
+            assert cep_data["pickup_point_id"] == "manual:sacolao-praca"
+            assert cep_data["pickup_branch_name"] == "Sacolão Pampulha"
+            assert cep_data["branch_address"] == "Rua das Flores, 50"
+            assert cep_data["latitude"] == -19.8620
+            assert cep_data["longitude"] == -43.9680
+
+            # GET /api/search omits manual stores by default AND ignores explicit manual slug
+            search_default = client.get("/api/search", params={"q": "tomate", "cep": "31270110"})
+            assert search_default.status_code == 200
+            assert search_default.json()["store_errors"] == []
+            assert "sacolao-praca" not in searched_slugs
+
+            searched_slugs.clear()
+            search_explicit = client.get(
+                "/api/search",
+                params={"q": "tomate", "cep": "31270110", "stores": "carrefour,sacolao-praca"},
+            )
+            assert search_explicit.status_code == 200
+            assert search_explicit.json()["store_errors"] == []
+            assert searched_slugs == ["carrefour"]
+
+            # Manual price validation errors -> 422 / 404
+            assert (
+                client.post(
+                    "/api/watchlist/manual-price",
+                    json={"store_slug": "carrefour", "product_name": "Tomate", "price": 5.0},
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    "/api/watchlist/manual-price",
+                    json={"store_slug": "nao-existe", "product_name": "Tomate", "price": 5.0},
+                ).status_code
+                == 404
+            )
+            assert (
+                client.post(
+                    "/api/watchlist/manual-price",
+                    json={"store_slug": "sacolao-praca", "product_id": 99999, "price": 5.0},
+                ).status_code
+                == 404
+            )
+            assert (
+                client.post(
+                    "/api/watchlist/manual-price",
+                    json={"store_slug": "sacolao-praca", "product_name": "Tomate", "in_stock": True},
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    "/api/watchlist/manual-price",
+                    json={
+                        "store_slug": "sacolao-praca",
+                        "product_name": "Tomate",
+                        "price": 5.0,
+                        "wholesale_price": 4.0,
+                    },
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    "/api/watchlist/manual-price",
+                    json={
+                        "store_slug": "sacolao-praca",
+                        "product_name": "Tomate",
+                        "price": 5.0,
+                        "scraped_date": "20-11-2026",
+                    },
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    "/api/watchlist/manual-price",
+                    json={"store_slug": "sacolao-praca", "price": 5.0},
+                ).status_code
+                == 422
+            )
+
+            # Log manual price for new product with stale date (15 days ago) -> 201
+            stale_resp = client.post(
+                "/api/watchlist/manual-price",
+                json={
+                    "store_slug": "sacolao-praca",
+                    "product_name": "Mamão Formosa 1.5kg",
+                    "category": "Hortifrúti",
+                    "price": 9.00,
+                    "wholesale_price": 7.50,
+                    "wholesale_min_qty": 3,
+                    "scraped_date": stale_date,
+                },
+            )
+            assert stale_resp.status_code == 201
+            stale_prod = stale_resp.json()
+            assert stale_prod["category"] == "Hortifrúti"
+            link = stale_prod["sku_links"][0]
+            assert link["source_type"] == "manual"
+            assert link["latest_price"]["in_store_now"] is True
+            assert link["latest_price"]["unit_price"] == 6.0
+            assert link["latest_price"]["unit_type"] == "kg"
+
+            # Today update on same product -> ADR-003 + replace_today overwrite
+            client.post(
+                "/api/watchlist/manual-price",
+                json={
+                    "store_slug": "sacolao-praca",
+                    "product_id": stale_prod["id"],
+                    "price": 8.40,
+                    "scraped_date": today_str,
+                },
+            )
+            higher_ignored = client.post(
+                "/api/watchlist/manual-price",
+                json={
+                    "store_slug": "sacolao-praca",
+                    "product_id": stale_prod["id"],
+                    "price": 9.90,
+                    "scraped_date": today_str,
+                    "replace_today": False,
+                },
+            ).json()
+            assert higher_ignored["sku_links"][0]["latest_price"]["price"] == 8.40
+
+            replaced = client.post(
+                "/api/watchlist/manual-price",
+                json={
+                    "store_slug": "sacolao-praca",
+                    "product_id": stale_prod["id"],
+                    "price": 9.10,
+                    "scraped_date": today_str,
+                    "replace_today": True,
+                },
+            ).json()
+            assert replaced["sku_links"][0]["latest_price"]["price"] == 9.10
+
+            # Second product logged with stale_date to check price_age_days == 15 in compare
+            stale_only = client.post(
+                "/api/watchlist/manual-price",
+                json={
+                    "store_slug": "sacolao-praca",
+                    "product_name": "Abacate 1kg",
+                    "price": 7.00,
+                    "scraped_date": stale_date,
+                },
+            ).json()
+
+            compare = client.get("/api/watchlist/compare").json()
+            by_pid = {p["product_id"]: p for p in compare["products"]}
+            fresh_offer = by_pid[stale_prod["id"]]["offers"][0]
+            assert fresh_offer["source_type"] == "manual"
+            assert fresh_offer["price_age_days"] == 0
+            assert fresh_offer["distance_km"] is not None
+            stale_offer = by_pid[stale_only["id"]]["offers"][0]
+            assert stale_offer["source_type"] == "manual"
+            assert stale_offer["price_age_days"] == 15
+
+            # Split-cart simulation uses manual store offer with source_type and travel metrics
+            sim = client.post(
+                "/api/cart/simulate",
+                json={"items": [{"product_id": stale_prod["id"], "quantity": 1}]},
+            ).json()
+            assert sim["best_single_store"]["store_slug"] == "sacolao-praca"
+            assert sim["best_single_store"]["source_type"] == "manual"
+            assert sim["best_single_store"]["distance_km"] is not None
+            assert sim["optimal_split"]["store_groups"][0]["source_type"] == "manual"
+            assert sim["optimal_split"]["extra_detour_km"] == 0.0
+            assert sim["optimal_split"]["extra_detour_minutes"] == 0
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_compare_surfaces_pack_size_variance_and_best_unit_value() -> None:
+    """S1C-7: GET /api/watchlist/compare surfaces pack-size variance and best unit value flags."""
+    from backend.database import local_today
+
+    today = local_today()
+    with TestClient(app) as client:
+        p1 = client.post(
+            "/api/watchlist/pin",
+            json={
+                "name": "Café Pilão",
+                "target_query": "cafe pilao",
+                "unit_type": "kg",
+                "sku": {
+                    "store_slug": "carrefour",
+                    "sku_id": "crf-500",
+                    "title": "Café Pilão 500g",
+                    "measurement_unit": "g",
+                    "unit_multiplier": 500.0,
+                    "in_stock": True,
+                    "price": 22.00,
+                    "unit_price": 44.00,
+                    "unit_type": "kg",
+                    "scraped_date": today,
+                },
+            },
+        ).json()
+        client.post(
+            "/api/watchlist/pin",
+            json={
+                "product_id": p1["id"],
+                "sku": {
+                    "store_slug": "supernosso",
+                    "sku_id": "sn-250",
+                    "title": "Café Pilão 250g",
+                    "measurement_unit": "g",
+                    "unit_multiplier": 250.0,
+                    "in_stock": True,
+                    "price": 13.00,
+                    "unit_price": 52.00,
+                    "unit_type": "kg",
+                    "scraped_date": today,
+                },
+            },
+        )
+
+        compare = client.get("/api/watchlist/compare")
+        assert compare.status_code == 200
+        row = compare.json()["products"][0]
+        assert row["has_pack_size_variance"] is True
+        assert row["best_unit_value_store_slug"] == "carrefour"
+        offers = {o["store_slug"]: o for o in row["offers"]}
+        assert offers["carrefour"]["is_best_unit_value"] is True
+        assert offers["carrefour"]["measurement_unit"] == "g"
+        assert offers["carrefour"]["unit_multiplier"] == 500.0
+        assert offers["supernosso"]["is_best_unit_value"] is False
+
+
+def test_store_rules_and_transport_cost_endpoints() -> None:
+    """S1C-8: GET /api/stores, PATCH /api/stores/{slug}/rules, and transport_cost_per_km in /api/settings."""
+    with TestClient(app) as client:
+        stores_resp = client.get("/api/stores")
+        assert stores_resp.status_code == 200
+        by_slug = {s["slug"]: s for s in stores_resp.json()}
+        assert by_slug["atacadao"]["min_order_delivery"] == pytest.approx(250.0)
+        assert by_slug["carrefour"]["min_order_delivery"] == pytest.approx(0.0)
+        assert by_slug["carrefour"]["min_order_pickup"] == pytest.approx(0.0)
+        assert by_slug["carrefour"]["base_delivery_fee"] is None
+        assert by_slug["carrefour"]["free_delivery_above"] is None
+
+        # Update rules via PATCH
+        patch_resp = client.patch(
+            "/api/stores/carrefour/rules",
+            json={
+                "min_order_pickup": 30.0,
+                "min_order_delivery": 100.0,
+                "base_delivery_fee": 14.90,
+                "free_delivery_above": 199.0,
+            },
+        )
+        assert patch_resp.status_code == 200
+        patched = patch_resp.json()
+        assert patched["min_order_pickup"] == pytest.approx(30.0)
+        assert patched["min_order_delivery"] == pytest.approx(100.0)
+        assert patched["base_delivery_fee"] == pytest.approx(14.90)
+        assert patched["free_delivery_above"] == pytest.approx(199.0)
+
+        # Clear nullable delivery fee fields with null -> 200
+        clear_resp = client.patch(
+            "/api/stores/carrefour/rules",
+            json={"base_delivery_fee": None, "free_delivery_above": None},
+        )
+        assert clear_resp.status_code == 200
+        assert clear_resp.json()["base_delivery_fee"] is None
+        assert clear_resp.json()["free_delivery_above"] is None
+        assert clear_resp.json()["min_order_delivery"] == pytest.approx(100.0)
+
+        # Propagates to /api/stores/sessions, /api/health, and /api/watchlist/compare
+        client.put("/api/stores/sessions/carrefour", json={"cep": "31270110", "pickup_point_id": "pp-1"})
+        sessions = {s["store_slug"]: s for s in client.get("/api/stores/sessions").json()}
+        assert sessions["carrefour"]["min_order_delivery"] == pytest.approx(100.0)
+        health_stores = {s["slug"]: s for s in client.get("/api/health").json()["stores"]}
+        assert health_stores["atacadao"]["min_order_delivery"] == pytest.approx(250.0)
+        compare_stores = {s["slug"]: s for s in client.get("/api/watchlist/compare").json()["stores"]}
+        assert compare_stores["carrefour"]["min_order_pickup"] == pytest.approx(30.0)
+
+        # Validation & 404 checks
+        assert client.patch("/api/stores/unknown-store/rules", json={"min_order_pickup": 10.0}).status_code == 404
+        for bad_rule in (
+            {"min_order_pickup": None},
+            {"min_order_delivery": None},
+            {"min_order_delivery": -1.0},
+            {"base_delivery_fee": -0.5},
+        ):
+            assert client.patch("/api/stores/carrefour/rules", json=bad_rule).status_code == 422
+
+        # Settings transport_cost_per_km
+        settings = client.get("/api/settings").json()
+        assert settings["transport_cost_per_km"] == pytest.approx(1.20)
+        upd = client.put("/api/settings", json={"transport_cost_per_km": 1.85})
+        assert upd.status_code == 200
+        assert upd.json()["transport_cost_per_km"] == pytest.approx(1.85)
+        partial = client.put("/api/settings", json={"home_address": "Av. Brasil, 500"})
+        assert partial.status_code == 200
+        assert partial.json()["transport_cost_per_km"] == pytest.approx(1.85)
+        assert client.put("/api/settings", json={"transport_cost_per_km": None}).status_code == 422
+        assert client.put("/api/settings", json={"transport_cost_per_km": -0.1}).status_code == 422
+
+
+def test_cart_simulate_landed_cost_pickup_and_delivery() -> None:
+    """S1C-8: simulate_split_cart accounts for transport/delivery fees, min orders, and landed-cost savings."""
+    from backend.database import local_today
+
+    today = local_today()
+    with TestClient(app) as client:
+        # Carrefour Pampulha (1.17 km one-way -> 2.34 km round-trip), Supernosso Savassi (>10 km), Atacadão (no coords)
+        client.put(
+            "/api/stores/sessions/carrefour",
+            json={
+                "cep": "31270110",
+                "pickup_point_id": "pp-crf",
+                "pickup_branch_name": "Carrefour Pampulha",
+                "latitude": -19.8654,
+                "longitude": -43.9632,
+            },
+        )
+        client.put(
+            "/api/stores/sessions/supernosso",
+            json={
+                "cep": "31270110",
+                "pickup_point_id": "pp-sn",
+                "pickup_branch_name": "Supernosso Savassi",
+                "latitude": -19.9367,
+                "longitude": -43.9347,
+            },
+        )
+        client.put(
+            "/api/stores/sessions/atacadao",
+            json={"cep": "31270110", "pickup_point_id": "pp-atc"},
+        )
+
+        p1 = client.post(
+            "/api/watchlist/pin",
+            json={
+                "name": "Arroz 5kg",
+                "category": "Mercearia & Grãos",
+                "unit_type": "kg",
+                "sku": {
+                    "store_slug": "carrefour",
+                    "sku_id": "crf-arroz",
+                    "title": "Arroz 5kg",
+                    "in_stock": True,
+                    "price": 20.00,
+                    "unit_price": 4.00,
+                    "unit_type": "kg",
+                    "in_store_now": True,
+                    "scraped_date": today,
+                },
+            },
+        ).json()
+        client.post(
+            "/api/watchlist/pin",
+            json={
+                "product_id": p1["id"],
+                "sku": {
+                    "store_slug": "supernosso",
+                    "sku_id": "sn-arroz",
+                    "title": "Arroz 5kg",
+                    "in_stock": True,
+                    "price": 28.00,
+                    "unit_price": 5.60,
+                    "unit_type": "kg",
+                    "in_store_now": True,
+                    "scraped_date": today,
+                },
+            },
+        )
+        p2 = client.post(
+            "/api/watchlist/pin",
+            json={
+                "name": "Café 500g",
+                "category": "Padaria & Matinais",
+                "unit_type": "kg",
+                "sku": {
+                    "store_slug": "carrefour",
+                    "sku_id": "crf-cafe",
+                    "title": "Café 500g",
+                    "in_stock": True,
+                    "price": 18.00,
+                    "unit_price": 36.00,
+                    "unit_type": "kg",
+                    "in_store_now": True,
+                    "scraped_date": today,
+                },
+            },
+        ).json()
+        client.post(
+            "/api/watchlist/pin",
+            json={
+                "product_id": p2["id"],
+                "sku": {
+                    "store_slug": "supernosso",
+                    "sku_id": "sn-cafe",
+                    "title": "Café 500g",
+                    "in_stock": True,
+                    "price": 12.00,
+                    "unit_price": 24.00,
+                    "unit_type": "kg",
+                    "in_store_now": True,
+                    "scraped_date": today,
+                },
+            },
+        )
+
+        # 1. Pickup without transport cost: split saves R$ 6.00 (38.00 vs 32.00)
+        no_fuel = client.post(
+            "/api/cart/simulate",
+            json={
+                "items": [{"product_id": p1["id"], "quantity": 1}, {"product_id": p2["id"], "quantity": 1}],
+                "fulfillment_mode": "pickup",
+                "include_transport_cost": False,
+            },
+        )
+        assert no_fuel.status_code == 200
+        nf = no_fuel.json()
+        assert nf["fulfillment_mode"] == "pickup"
+        assert nf["include_transport_cost"] is False
+        assert nf["best_single_store"]["store_slug"] == "carrefour"
+        assert nf["best_single_store"]["transport_fee"] == 0.0
+        assert nf["best_single_store"]["landed_total"] == pytest.approx(38.00)
+        assert nf["optimal_split"]["transport_fee"] == 0.0
+        assert nf["optimal_split"]["landed_total"] == pytest.approx(32.00)
+        assert nf["extra_detour_cost"] == 0.0
+        assert nf["savings_vs_best_single"] == pytest.approx(6.00)
+        assert nf["recommend_split"] is True
+
+        # 2. Pickup WITH transport cost (default 1.20/km): Savassi detour outweighs R$ 6 item savings
+        with_fuel = client.post(
+            "/api/cart/simulate",
+            json={
+                "items": [{"product_id": p1["id"], "quantity": 1}, {"product_id": p2["id"], "quantity": 1}],
+                "fulfillment_mode": "pickup",
+                "include_transport_cost": True,
+            },
+        )
+        assert with_fuel.status_code == 200
+        wf = with_fuel.json()
+        assert wf["transport_cost_per_km"] == pytest.approx(1.20)
+        best_single = wf["best_single_store"]
+        assert best_single["store_slug"] == "carrefour"
+        assert best_single["transport_fee"] == pytest.approx(2.81)  # round(2.34 * 1.20, 2)
+        assert best_single["landed_total"] == pytest.approx(40.81)
+        split = wf["optimal_split"]
+        expected_split_fee = round(split["total_route_km"] * 1.20, 2)
+        assert split["transport_fee"] == pytest.approx(expected_split_fee)
+        assert split["fee_total"] == pytest.approx(expected_split_fee)
+        assert split["landed_total"] == pytest.approx(round(32.00 + expected_split_fee, 2))
+        assert wf["extra_detour_cost"] == pytest.approx(round(split["extra_detour_km"] * 1.20, 2))
+        assert round(sum(g["transport_fee"] for g in split["store_groups"]), 2) == pytest.approx(expected_split_fee)
+        assert wf["savings_vs_best_single"] == 0.0
+        assert wf["recommend_split"] is False
+
+        # 3. Delivery mode: fee rules, free_delivery_above waiver, and Atacadão R$ 250 min_order
+        client.patch(
+            "/api/stores/carrefour/rules",
+            json={"min_order_delivery": 100.0, "base_delivery_fee": 12.0, "free_delivery_above": 200.0},
+        )
+        p3 = client.post(
+            "/api/watchlist/pin",
+            json={
+                "name": "Açúcar 5kg",
+                "category": "Mercearia & Grãos",
+                "sku": {
+                    "store_slug": "atacadao",
+                    "sku_id": "atc-acucar",
+                    "title": "Açúcar 5kg",
+                    "in_stock": True,
+                    "price": 16.00,
+                    "in_store_now": True,
+                    "scraped_date": today,
+                },
+            },
+        ).json()
+        client.post(
+            "/api/watchlist/pin",
+            json={
+                "product_id": p3["id"],
+                "sku": {
+                    "store_slug": "carrefour",
+                    "sku_id": "crf-acucar",
+                    "title": "Açúcar 5kg",
+                    "in_stock": True,
+                    "price": 18.00,
+                    "in_store_now": True,
+                    "scraped_date": today,
+                },
+            },
+        )
+
+        deliv = client.post(
+            "/api/cart/simulate",
+            json={
+                "items": [{"product_id": p1["id"], "quantity": 1}, {"product_id": p3["id"], "quantity": 1}],
+                "fulfillment_mode": "delivery",
+            },
+        ).json()
+        assert deliv["fulfillment_mode"] == "delivery"
+        assert deliv["extra_detour_cost"] == 0.0
+        by_single = {o["store_slug"]: o for o in deliv["single_store_options"]}
+        assert by_single["carrefour"]["delivery_fee"] == pytest.approx(12.00)
+        assert by_single["carrefour"]["transport_fee"] == 0.0
+        assert by_single["carrefour"]["landed_total"] == pytest.approx(50.00)
+        assert by_single["carrefour"]["below_min_order"] is True
+        assert by_single["carrefour"]["min_order_shortfall"] == pytest.approx(62.00)
+        assert by_single["atacadao"]["below_min_order"] is True
+        assert by_single["atacadao"]["min_order_required"] == pytest.approx(250.00)
+        assert by_single["atacadao"]["min_order_shortfall"] == pytest.approx(234.00)
+        assert deliv["optimal_split"]["below_min_order"] is True
+        assert deliv["optimal_split"]["min_order_shortfall"] == pytest.approx(314.00)
+
+        # Free delivery threshold waiver (10x R$ 20.00 = R$ 200.00 >= free_delivery_above 200.00)
+        waived = client.post(
+            "/api/cart/simulate",
+            json={"items": [{"product_id": p1["id"], "quantity": 10}], "fulfillment_mode": "delivery"},
+        ).json()
+        crf_waived = next(o for o in waived["single_store_options"] if o["store_slug"] == "carrefour")
+        assert crf_waived["items_subtotal"] == pytest.approx(200.00)
+        assert crf_waived["delivery_fee"] == 0.0
+        assert crf_waived["landed_total"] == pytest.approx(200.00)
+        assert crf_waived["below_min_order"] is False
+        assert crf_waived["min_order_shortfall"] == 0.0
+
+
+def test_cart_export_csv_bom_and_centavo_reconciliation() -> None:
+    """S1C-8: POST /api/cart/export-csv emits UTF-8 BOM, 13 columns, and exact centavo fee allocation."""
+    import csv
+    import io
+
+    from backend.database import local_today
+    from backend.models import allocate_centavos
+
+    assert allocate_centavos(10.00, [10.00, 10.00, 10.00]) == [3.33, 3.33, 3.34]
+    assert allocate_centavos(0.0, [10.00, 20.00]) == [0.0, 0.0]
+
+    today = local_today()
+    with TestClient(app) as client:
+        client.patch("/api/stores/carrefour/rules", json={"base_delivery_fee": 10.00})
+        pids: list[int] = []
+        for idx in range(1, 4):
+            prod = client.post(
+                "/api/watchlist/pin",
+                json={
+                    "name": f"Item {idx}",
+                    "category": "Mercearia & Grãos",
+                    "unit_type": "un",
+                    "sku": {
+                        "store_slug": "carrefour",
+                        "sku_id": f"crf-item-{idx}",
+                        "title": f"Item {idx} 1un",
+                        "in_stock": True,
+                        "price": 10.00,
+                        "unit_price": 10.00,
+                        "unit_type": "un",
+                        "in_store_now": True,
+                        "scraped_date": today,
+                    },
+                },
+            ).json()
+            pids.append(prod["id"])
+
+        # Add higher-priced Supernosso option on item 1 so split vs best_single can also be tested
+        client.post(
+            "/api/watchlist/pin",
+            json={
+                "product_id": pids[0],
+                "sku": {
+                    "store_slug": "supernosso",
+                    "sku_id": "sn-item-1",
+                    "title": "Item 1 1un",
+                    "in_stock": True,
+                    "price": 13.00,
+                    "unit_price": 13.00,
+                    "unit_type": "un",
+                    "in_store_now": True,
+                    "scraped_date": today,
+                },
+            },
+        )
+
+        resp = client.post(
+            "/api/cart/export-csv",
+            json={
+                "items": [{"product_id": pid, "quantity": 1} for pid in pids],
+                "fulfillment_mode": "delivery",
+                "strategy": "optimal_split",
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("text/csv; charset=utf-8")
+        assert resp.headers["content-disposition"] == f'attachment; filename="bh-grocery-scout-{today}.csv"'
+        assert resp.content.startswith(b"\xef\xbb\xbf")
+
+        text = resp.content.decode("utf-8-sig")
+        rows = list(csv.reader(io.StringIO(text)))
+        assert rows[0] == [
+            "date",
+            "store",
+            "fulfillment_mode",
+            "category",
+            "product_name",
+            "sku_title",
+            "qty",
+            "unit_type",
+            "unit_price_brl",
+            "item_subtotal_brl",
+            "allocated_fee_brl",
+            "line_total_brl",
+            "estimated_savings_brl",
+        ]
+        data_rows = rows[1:]
+        assert len(data_rows) == 3
+        assert [r[10] for r in data_rows] == ["3.33", "3.33", "3.34"]
+        assert [r[11] for r in data_rows] == ["13.33", "13.33", "13.34"]
+        assert sum(float(r[10]) for r in data_rows) == pytest.approx(10.00)
+        assert sum(float(r[11]) for r in data_rows) == pytest.approx(40.00)
+        assert data_rows[0][0] == today
+        assert data_rows[0][2] == "delivery"
+        assert data_rows[0][3] == "Mercearia & Grãos"
+
+        # Multi-store split export with savings allocation & best_single_store zero savings
+        client.patch("/api/stores/carrefour/rules", json={"base_delivery_fee": 0.0})
+        client.post(
+            "/api/watchlist/pin",
+            json={
+                "product_id": pids[1],
+                "sku": {
+                    "store_slug": "supernosso",
+                    "sku_id": "sn-item-2",
+                    "title": "Item 2 1un",
+                    "in_stock": True,
+                    "price": 7.00,
+                    "unit_price": 7.00,
+                    "unit_type": "un",
+                    "in_store_now": True,
+                    "scraped_date": today,
+                },
+            },
+        )
+        split_csv = client.post(
+            "/api/cart/export-csv",
+            json={
+                "items": [{"product_id": pids[0], "quantity": 1}, {"product_id": pids[1], "quantity": 1}],
+                "fulfillment_mode": "delivery",
+                "strategy": "optimal_split",
+            },
+        )
+        assert split_csv.status_code == 200
+        split_rows = list(csv.reader(io.StringIO(split_csv.content.decode("utf-8-sig"))))[1:]
+        assert len(split_rows) == 2
+        assert round(sum(float(r[12]) for r in split_rows), 2) == pytest.approx(3.00)
+
+        single_csv = client.post(
+            "/api/cart/export-csv",
+            json={
+                "items": [{"product_id": pids[0], "quantity": 1}, {"product_id": pids[1], "quantity": 1}],
+                "fulfillment_mode": "delivery",
+                "strategy": "best_single_store",
+            },
+        )
+        assert single_csv.status_code == 200
+        single_rows = list(csv.reader(io.StringIO(single_csv.content.decode("utf-8-sig"))))[1:]
+        assert all(r[12] == "0.00" for r in single_rows)
+
+        # Unknown product_id -> 404
+        assert (
+            client.post(
+                "/api/cart/export-csv",
+                json={"items": [{"product_id": 99999, "quantity": 1}]},
+            ).status_code
+            == 404
+        )

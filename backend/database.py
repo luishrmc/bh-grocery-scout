@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
+import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
@@ -12,7 +14,14 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from backend.scrapers.base import build_maps_url
+from backend.models import (
+    DEFAULT_HOME_ADDRESS,
+    DEFAULT_HOME_CEP,
+    DEFAULT_HOME_LAT,
+    DEFAULT_HOME_LNG,
+    DEFAULT_TRANSPORT_COST_PER_KM,
+)
+from backend.scrapers.base import build_maps_url, extract_pack_units, normalize_unit_price
 
 _SAO_PAULO_TZ = ZoneInfo("America/Sao_Paulo")
 
@@ -23,6 +32,11 @@ _DEFAULT_STORES: tuple[tuple[str, str, str, str], ...] = (
     ("apoio", "Apoio Mineiro", "https://www.apoioentrega.com", "vtex"),
 )
 DEFAULT_STORES = _DEFAULT_STORES
+DEFAULT_GROCERY_CATEGORY = "Mercearia & Grãos"
+
+
+class DuplicateSlugError(ValueError):
+    """Raised when an explicit manual store slug already exists."""
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS stores (
@@ -31,7 +45,22 @@ CREATE TABLE IF NOT EXISTS stores (
     name TEXT NOT NULL,
     base_url TEXT NOT NULL,
     adapter_type TEXT NOT NULL DEFAULT 'vtex',
+    source_type TEXT NOT NULL DEFAULT 'vtex' CHECK (source_type IN ('vtex', 'manual')),
+    min_order_pickup REAL NOT NULL DEFAULT 0.0,
+    min_order_delivery REAL NOT NULL DEFAULT 0.0,
+    base_delivery_fee REAL,
+    free_delivery_above REAL,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS user_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    home_address TEXT NOT NULL,
+    cep TEXT NOT NULL,
+    home_lat REAL NOT NULL,
+    home_lng REAL NOT NULL,
+    transport_cost_per_km REAL NOT NULL DEFAULT 1.20,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS store_sessions (
@@ -58,7 +87,20 @@ CREATE TABLE IF NOT EXISTS products (
     name TEXT NOT NULL,
     target_query TEXT NOT NULL,
     unit_type TEXT,
+    category TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS grocery_list (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'Mercearia & Grãos',
+    quantity INTEGER NOT NULL DEFAULT 1 CHECK (quantity >= 1 AND quantity <= 99),
+    product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+    checked INTEGER NOT NULL DEFAULT 0 CHECK (checked IN (0, 1)),
+    notes TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS sku_links (
@@ -95,6 +137,7 @@ CREATE INDEX IF NOT EXISTS idx_sku_links_product_id ON sku_links(product_id);
 CREATE INDEX IF NOT EXISTS idx_sku_links_product_store ON sku_links(product_id, store_id);
 CREATE INDEX IF NOT EXISTS idx_price_history_sku_date ON price_history(sku_link_id, scraped_date DESC);
 CREATE INDEX IF NOT EXISTS idx_price_history_sku_stock_date ON price_history(sku_link_id, in_stock, scraped_date);
+CREATE INDEX IF NOT EXISTS idx_grocery_list_category ON grocery_list(category, checked, id);
 """
 
 
@@ -168,14 +211,137 @@ def init_db(db_path: Path | str | None = None) -> Path:
         ):
             if col_name not in session_cols:
                 conn.execute(f"ALTER TABLE store_sessions ADD COLUMN {col_name} {col_type}")
+        product_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(products)").fetchall()
+        }
+        if "category" not in product_cols:
+            conn.execute("ALTER TABLE products ADD COLUMN category TEXT")
+        store_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(stores)").fetchall()
+        }
+        if "source_type" not in store_cols:
+            conn.execute(
+                "ALTER TABLE stores ADD COLUMN source_type TEXT NOT NULL DEFAULT 'vtex' "
+                "CHECK (source_type IN ('vtex', 'manual'))"
+            )
+        had_min_order_delivery = "min_order_delivery" in store_cols
+        for col_name, col_ddl in (
+            ("min_order_pickup", "REAL NOT NULL DEFAULT 0.0"),
+            ("min_order_delivery", "REAL NOT NULL DEFAULT 0.0"),
+            ("base_delivery_fee", "REAL"),
+            ("free_delivery_above", "REAL"),
+        ):
+            if col_name not in store_cols:
+                conn.execute(f"ALTER TABLE stores ADD COLUMN {col_name} {col_ddl}")
+        if not had_min_order_delivery:
+            conn.execute(
+                "UPDATE stores SET min_order_delivery = 250.0 "
+                "WHERE slug = 'atacadao' AND min_order_delivery = 0.0"
+            )
+
+        settings_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(user_settings)").fetchall()
+        }
+        if "transport_cost_per_km" not in settings_cols:
+            conn.execute(
+                "ALTER TABLE user_settings "
+                f"ADD COLUMN transport_cost_per_km REAL NOT NULL DEFAULT {DEFAULT_TRANSPORT_COST_PER_KM}"
+            )
+
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO user_settings (
+                id, home_address, cep, home_lat, home_lng, transport_cost_per_km
+            )
+            VALUES (1, ?, ?, ?, ?, ?)
+            """,
+            (
+                DEFAULT_HOME_ADDRESS,
+                DEFAULT_HOME_CEP,
+                DEFAULT_HOME_LAT,
+                DEFAULT_HOME_LNG,
+                DEFAULT_TRANSPORT_COST_PER_KM,
+            ),
+        )
         conn.executemany(
             """
-            INSERT OR IGNORE INTO stores (slug, name, base_url, adapter_type)
-            VALUES (?, ?, ?, ?)
+            INSERT OR IGNORE INTO stores (slug, name, base_url, adapter_type, min_order_delivery)
+            VALUES (?, ?, ?, ?, ?)
             """,
-            _DEFAULT_STORES,
+            [
+                (slug, name, base_url, adapter_type, 250.0 if slug == "atacadao" else 0.0)
+                for slug, name, base_url, adapter_type in _DEFAULT_STORES
+            ],
         )
     return resolved
+
+
+def get_user_settings(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Return the singleton home origin settings row (id = 1)."""
+    row = conn.execute("SELECT * FROM user_settings WHERE id = 1").fetchone()
+    if row is None:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO user_settings (
+                id, home_address, cep, home_lat, home_lng, transport_cost_per_km
+            )
+            VALUES (1, ?, ?, ?, ?, ?)
+            """,
+            (
+                DEFAULT_HOME_ADDRESS,
+                DEFAULT_HOME_CEP,
+                DEFAULT_HOME_LAT,
+                DEFAULT_HOME_LNG,
+                DEFAULT_TRANSPORT_COST_PER_KM,
+            ),
+        )
+        row = conn.execute("SELECT * FROM user_settings WHERE id = 1").fetchone()
+    assert row is not None
+    return dict(row)
+
+
+def upsert_user_settings(
+    conn: sqlite3.Connection,
+    *,
+    home_address: str,
+    cep: str,
+    home_lat: float,
+    home_lng: float,
+    transport_cost_per_km: float | None = None,
+) -> dict[str, Any]:
+    """Create or update the singleton home origin settings row (id = 1)."""
+    if transport_cost_per_km is None:
+        existing = conn.execute(
+            "SELECT transport_cost_per_km FROM user_settings WHERE id = 1"
+        ).fetchone()
+        resolved_cost = (
+            float(existing["transport_cost_per_km"])
+            if existing is not None and existing["transport_cost_per_km"] is not None
+            else DEFAULT_TRANSPORT_COST_PER_KM
+        )
+    else:
+        resolved_cost = float(transport_cost_per_km)
+
+    conn.execute(
+        """
+        INSERT INTO user_settings (
+            id, home_address, cep, home_lat, home_lng, transport_cost_per_km, updated_at
+        )
+        VALUES (1, ?, ?, ?, ?, ?, datetime('now'))
+        ON CONFLICT(id) DO UPDATE SET
+            home_address = excluded.home_address,
+            cep = excluded.cep,
+            home_lat = excluded.home_lat,
+            home_lng = excluded.home_lng,
+            transport_cost_per_km = excluded.transport_cost_per_km,
+            updated_at = datetime('now')
+        """,
+        (home_address, cep, home_lat, home_lng, resolved_cost),
+    )
+    return get_user_settings(conn)
 
 
 def list_stores(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -190,6 +356,41 @@ def get_store_by_slug(conn: sqlite3.Connection, slug: str) -> dict[str, Any] | N
     return dict(row) if row is not None else None
 
 
+def update_store_rules(
+    conn: sqlite3.Connection,
+    store_slug: str,
+    *,
+    fields_set: set[str],
+    min_order_pickup: float | None = None,
+    min_order_delivery: float | None = None,
+    base_delivery_fee: float | None = None,
+    free_delivery_above: float | None = None,
+) -> dict[str, Any] | None:
+    """Partially update store minimum-order and delivery fee rules."""
+    if get_store_by_slug(conn, store_slug) is None:
+        return None
+    updates: list[str] = []
+    params: list[Any] = []
+    field_values: dict[str, float | None] = {
+        "min_order_pickup": min_order_pickup,
+        "min_order_delivery": min_order_delivery,
+        "base_delivery_fee": base_delivery_fee,
+        "free_delivery_above": free_delivery_above,
+    }
+    for col in ("min_order_pickup", "min_order_delivery", "base_delivery_fee", "free_delivery_above"):
+        if col not in fields_set:
+            continue
+        val = field_values[col]
+        if col in ("min_order_pickup", "min_order_delivery") and val is None:
+            raise ValueError(f"Field '{col}' cannot be null")
+        updates.append(f"{col} = ?")
+        params.append(float(val) if val is not None else None)
+    if updates:
+        params.append(store_slug)
+        conn.execute(f"UPDATE stores SET {', '.join(updates)} WHERE slug = ?", params)
+    return get_store_by_slug(conn, store_slug)
+
+
 def list_store_sessions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """Return all saved store sessions joined with store metadata."""
     rows = conn.execute(
@@ -198,7 +399,12 @@ def list_store_sessions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             ss.*,
             s.slug AS store_slug,
             s.name AS store_name,
-            s.base_url AS base_url
+            s.base_url AS base_url,
+            s.source_type AS source_type,
+            s.min_order_pickup AS min_order_pickup,
+            s.min_order_delivery AS min_order_delivery,
+            s.base_delivery_fee AS base_delivery_fee,
+            s.free_delivery_above AS free_delivery_above
         FROM store_sessions ss
         JOIN stores s ON s.id = ss.store_id
         ORDER BY s.id ASC
@@ -287,7 +493,16 @@ def upsert_store_session(
     )
     row = conn.execute(
         """
-        SELECT ss.*, s.slug AS store_slug, s.name AS store_name, s.base_url AS base_url
+        SELECT
+            ss.*,
+            s.slug AS store_slug,
+            s.name AS store_name,
+            s.base_url AS base_url,
+            s.source_type AS source_type,
+            s.min_order_pickup AS min_order_pickup,
+            s.min_order_delivery AS min_order_delivery,
+            s.base_delivery_fee AS base_delivery_fee,
+            s.free_delivery_above AS free_delivery_above
         FROM store_sessions ss
         JOIN stores s ON s.id = ss.store_id
         WHERE ss.store_id = ?
@@ -306,18 +521,55 @@ def create_product(
     name: str,
     target_query: str,
     unit_type: str | None = None,
+    category: str | None = None,
 ) -> dict[str, Any]:
     """Insert a new watchlist product."""
     cursor = conn.execute(
         """
-        INSERT INTO products (name, target_query, unit_type)
-        VALUES (?, ?, ?)
+        INSERT INTO products (name, target_query, unit_type, category)
+        VALUES (?, ?, ?, ?)
         """,
-        (name, target_query, unit_type),
+        (name, target_query, unit_type, category),
     )
     row = conn.execute("SELECT * FROM products WHERE id = ?", (cursor.lastrowid,)).fetchone()
     assert row is not None
     return dict(row)
+
+
+def update_product(
+    conn: sqlite3.Connection,
+    product_id: int,
+    *,
+    fields_set: set[str],
+    name: str | None = None,
+    target_query: str | None = None,
+    unit_type: str | None = None,
+    category: str | None = None,
+) -> dict[str, Any] | None:
+    """Partially update a watchlist product and return the updated record with links."""
+    existing = conn.execute("SELECT id FROM products WHERE id = ?", (product_id,)).fetchone()
+    if existing is None:
+        return None
+
+    updates: list[str] = []
+    params: list[Any] = []
+    for field, value in (
+        ("name", name),
+        ("target_query", target_query),
+        ("unit_type", unit_type),
+        ("category", category),
+    ):
+        if field in fields_set:
+            updates.append(f"{field} = ?")
+            params.append(value)
+
+    if updates:
+        params.append(product_id)
+        conn.execute(
+            f"UPDATE products SET {', '.join(updates)} WHERE id = ?",
+            params,
+        )
+    return get_product_with_links(conn, product_id)
 
 
 def link_sku(
@@ -364,7 +616,7 @@ def link_sku(
     )
     row = conn.execute(
         """
-        SELECT sl.*, s.slug AS store_slug, s.name AS store_name
+        SELECT sl.*, s.slug AS store_slug, s.name AS store_name, s.source_type AS source_type
         FROM sku_links sl
         JOIN stores s ON s.id = sl.store_id
         WHERE sl.store_id = ? AND sl.sku_id = ?
@@ -389,14 +641,23 @@ def upsert_price_history(
     unit_type: str | None = None,
     wholesale_price: float | None = None,
     wholesale_min_qty: int | None = None,
+    force_overwrite: bool = False,
 ) -> None:
     """Atomically upsert daily lowest in-stock price for (sku_link_id, scraped_date)."""
     day = scraped_date or local_today()
     stock_flag = 1 if in_stock else 0
     in_store_flag = 1 if (in_stock and in_store_now) else 0
     est_val = shipping_estimate if in_stock else None
-    conn.execute(
+    where_clause = (
+        ""
+        if force_overwrite
+        else """
+        WHERE excluded.in_stock = 1
+          AND (price_history.in_stock = 0 OR excluded.price <= price_history.price)
         """
+    )
+    conn.execute(
+        f"""
         INSERT INTO price_history (
             sku_link_id, scraped_date, in_stock, shipping_estimate, in_store_now,
             price, list_price, unit_price, unit_type, wholesale_price, wholesale_min_qty, updated_at
@@ -413,8 +674,7 @@ def upsert_price_history(
             wholesale_price = excluded.wholesale_price,
             wholesale_min_qty = excluded.wholesale_min_qty,
             updated_at = datetime('now')
-        WHERE excluded.in_stock = 1
-          AND (price_history.in_stock = 0 OR excluded.price <= price_history.price)
+        {where_clause}
         """,
         (
             sku_link_id,
@@ -430,6 +690,205 @@ def upsert_price_history(
             wholesale_min_qty,
         ),
     )
+
+
+def create_manual_store(
+    conn: sqlite3.Connection,
+    *,
+    name: str,
+    slug: str | None = None,
+    branch_name: str | None = None,
+    branch_address: str | None = None,
+    branch_neighborhood: str | None = None,
+    cep: str = DEFAULT_HOME_CEP,
+    latitude: float | None = None,
+    longitude: float | None = None,
+    base_url: str | None = None,
+    min_order_pickup: float = 0.0,
+    min_order_delivery: float = 0.0,
+    base_delivery_fee: float | None = None,
+    free_delivery_above: float | None = None,
+) -> dict[str, Any]:
+    """Create a manual neighborhood market (source_type='manual') and branch session."""
+    if slug is not None:
+        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug):
+            raise ValueError(
+                "Invalid slug format: use lowercase ASCII letters, digits, and single hyphens"
+            )
+        if get_store_by_slug(conn, slug) is not None:
+            raise DuplicateSlugError(f"Store slug {slug!r} already exists")
+        resolved_slug = slug
+    else:
+        decomposed = unicodedata.normalize("NFD", name)
+        ascii_text = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+        base_slug = re.sub(r"[^a-z0-9]+", "-", ascii_text.lower()).strip("-")
+        if not base_slug:
+            raise ValueError("Store name must contain alphanumeric characters to derive slug")
+        resolved_slug = base_slug
+        suffix = 2
+        while get_store_by_slug(conn, resolved_slug) is not None:
+            resolved_slug = f"{base_slug}-{suffix}"
+            suffix += 1
+
+    conn.execute(
+        """
+        INSERT INTO stores (
+            slug, name, base_url, adapter_type, source_type,
+            min_order_pickup, min_order_delivery, base_delivery_fee, free_delivery_above
+        )
+        VALUES (?, ?, ?, 'manual', 'manual', ?, ?, ?, ?)
+        """,
+        (
+            resolved_slug,
+            name,
+            base_url or "",
+            float(min_order_pickup),
+            float(min_order_delivery),
+            float(base_delivery_fee) if base_delivery_fee is not None else None,
+            float(free_delivery_above) if free_delivery_above is not None else None,
+        ),
+    )
+    return upsert_store_session(
+        conn,
+        store_slug=resolved_slug,
+        cep=cep,
+        pickup_point_id=f"manual:{resolved_slug}",
+        pickup_branch_name=branch_name or name,
+        branch_address=branch_address,
+        branch_neighborhood=branch_neighborhood,
+        latitude=latitude,
+        longitude=longitude,
+        maps_url=build_maps_url(latitude, longitude),
+    )
+
+
+def log_manual_price(
+    conn: sqlite3.Connection,
+    *,
+    store_slug: str,
+    product_id: int | None = None,
+    product_name: str | None = None,
+    category: str | None = None,
+    sku_id: str | None = None,
+    title: str | None = None,
+    price: float | None = None,
+    unit_price: float | None = None,
+    unit_type: str | None = None,
+    measurement_unit: str | None = None,
+    unit_multiplier: float = 1.0,
+    wholesale_price: float | None = None,
+    wholesale_min_qty: int | None = None,
+    in_stock: bool = True,
+    scraped_date: str | None = None,
+    replace_today: bool = False,
+) -> dict[str, Any]:
+    """Link/update a manual store SKU and record a daily price snapshot via ADR-003 upsert."""
+    store = get_store_by_slug(conn, store_slug)
+    if store is None:
+        raise LookupError(f"Unknown store slug: {store_slug!r}")
+    if store.get("source_type") != "manual":
+        raise ValueError(f"Store {store_slug!r} is not a manual store")
+
+    if product_id is not None:
+        prod_row = conn.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
+        if prod_row is None:
+            raise LookupError(f"Product {product_id} not found")
+        resolved_product_id = int(prod_row["id"])
+        resolved_product_name = str(prod_row["name"])
+        resolved_product_unit = prod_row["unit_type"]
+        if category is not None and prod_row["category"] is None:
+            conn.execute(
+                "UPDATE products SET category = ? WHERE id = ? AND category IS NULL",
+                (category, resolved_product_id),
+            )
+    elif product_name:
+        created = create_product(
+            conn,
+            name=product_name,
+            target_query=product_name,
+            unit_type=unit_type,
+            category=category,
+        )
+        resolved_product_id = int(created["id"])
+        resolved_product_name = str(created["name"])
+        resolved_product_unit = created.get("unit_type")
+    else:
+        raise ValueError("Either product_id or product_name is required")
+
+    existing_link: sqlite3.Row | None = None
+    if sku_id is None:
+        existing_link = conn.execute(
+            """
+            SELECT * FROM sku_links
+            WHERE product_id = ? AND store_id = ?
+            ORDER BY id ASC
+            LIMIT 1
+            """,
+            (resolved_product_id, store["id"]),
+        ).fetchone()
+    else:
+        existing_link = conn.execute(
+            "SELECT * FROM sku_links WHERE store_id = ? AND sku_id = ?",
+            (store["id"], sku_id),
+        ).fetchone()
+
+    effective_sku_id = (
+        sku_id
+        or (str(existing_link["sku_id"]) if existing_link is not None else None)
+        or f"manual-{store_slug}-p{resolved_product_id}"
+    )
+    effective_title = (
+        title
+        or (str(existing_link["title"]) if existing_link is not None else None)
+        or resolved_product_name
+    )
+
+    linked = link_sku(
+        conn,
+        product_id=resolved_product_id,
+        store_slug=store_slug,
+        sku_id=effective_sku_id,
+        title=effective_title,
+        seller_id="manual",
+        measurement_unit=measurement_unit,
+        unit_multiplier=unit_multiplier,
+    )
+
+    resolved_unit_price: float | None = unit_price if in_stock else None
+    resolved_unit_type: str | None = unit_type
+    if in_stock:
+        norm = normalize_unit_price(
+            price,
+            effective_title,
+            measurement_unit=measurement_unit,
+            unit_multiplier=unit_multiplier,
+        )
+        if resolved_unit_price is None and norm is not None:
+            resolved_unit_price = norm.unit_price
+        if resolved_unit_type is None:
+            resolved_unit_type = norm.unit_type if norm is not None else resolved_product_unit
+    elif resolved_unit_type is None:
+        resolved_unit_type = resolved_product_unit
+
+    day = scraped_date or local_today()
+    upsert_price_history(
+        conn,
+        sku_link_id=int(linked["id"]),
+        scraped_date=day,
+        in_stock=in_stock,
+        shipping_estimate=None,
+        in_store_now=bool(in_stock),
+        price=price if in_stock else None,
+        list_price=None,
+        unit_price=resolved_unit_price if in_stock else None,
+        unit_type=resolved_unit_type,
+        wholesale_price=wholesale_price if in_stock else None,
+        wholesale_min_qty=wholesale_min_qty if (in_stock and wholesale_price is not None) else None,
+        force_overwrite=replace_today,
+    )
+    product = get_product_with_links(conn, resolved_product_id)
+    assert product is not None
+    return product
 
 
 def delete_product(conn: sqlite3.Connection, product_id: int) -> bool:
@@ -452,7 +911,8 @@ def list_watchlist(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         SELECT
             sl.*,
             s.slug AS store_slug,
-            s.name AS store_name
+            s.name AS store_name,
+            s.source_type AS source_type
         FROM sku_links sl
         JOIN stores s ON s.id = sl.store_id
         ORDER BY sl.id ASC
@@ -503,6 +963,7 @@ def pin_watchlist_sku(
     target_query: str | None,
     unit_type: str | None,
     sku_data: dict[str, Any],
+    category: str | None = None,
 ) -> dict[str, Any]:
     """Pin a store SKU to an existing or newly created product, seeding optional price snapshot."""
     store_slug = str(sku_data["store_slug"]).strip()
@@ -513,10 +974,15 @@ def pin_watchlist_sku(
 
     resolved_product_id: int
     if product_id is not None:
-        row = conn.execute("SELECT id FROM products WHERE id = ?", (product_id,)).fetchone()
+        row = conn.execute("SELECT id, category FROM products WHERE id = ?", (product_id,)).fetchone()
         if row is None:
             raise ValueError(f"Product {product_id} not found")
         resolved_product_id = int(row["id"])
+        if category is not None and row["category"] is None:
+            conn.execute(
+                "UPDATE products SET category = ? WHERE id = ? AND category IS NULL",
+                (category, resolved_product_id),
+            )
     else:
         existing_link = conn.execute(
             "SELECT product_id FROM sku_links WHERE store_id = ? AND sku_id = ?",
@@ -524,6 +990,11 @@ def pin_watchlist_sku(
         ).fetchone()
         if existing_link is not None:
             resolved_product_id = int(existing_link["product_id"])
+            if category is not None:
+                conn.execute(
+                    "UPDATE products SET category = ? WHERE id = ? AND category IS NULL",
+                    (category, resolved_product_id),
+                )
         else:
             prod_name = (name or str(sku_data["title"])).strip()
             prod_query = (target_query or name or str(sku_data["title"])).strip()
@@ -533,6 +1004,7 @@ def pin_watchlist_sku(
                 name=prod_name,
                 target_query=prod_query,
                 unit_type=inferred_unit,
+                category=category,
             )
             resolved_product_id = int(created["id"])
 
@@ -569,6 +1041,30 @@ def pin_watchlist_sku(
     return product
 
 
+def _detect_pack_size_variance(offers: list[dict[str, Any]]) -> bool:
+    """Return True when store offers represent differing pack sizes or multipliers."""
+    if len(offers) < 2:
+        return False
+    parsed_sigs: list[tuple[float, str] | None] = []
+    raw_mults: list[float] = []
+    for offer in offers:
+        raw_mult = float(offer.get("unit_multiplier") or 1.0)
+        parsed = extract_pack_units(
+            str(offer.get("title") or ""),
+            measurement_unit=offer.get("measurement_unit"),
+            unit_multiplier=raw_mult,
+        )
+        parsed_sigs.append((round(parsed[0], 4), parsed[1]) if parsed is not None else None)
+        raw_mults.append(round(raw_mult, 4))
+
+    non_null_sigs = {sig for sig in parsed_sigs if sig is not None}
+    if len(non_null_sigs) > 1:
+        return True
+    if all(sig is not None for sig in parsed_sigs) and len(non_null_sigs) == 1:
+        return False
+    return len(set(raw_mults)) > 1
+
+
 def get_watchlist_compare(conn: sqlite3.Connection, days: int = 30) -> dict[str, Any]:
     """Return watchlist products with per-store latest offers and rolling N-day low analytics."""
     as_of_date = local_today()
@@ -593,6 +1089,7 @@ def get_watchlist_compare(conn: sqlite3.Connection, days: int = 30) -> dict[str,
             sl.*,
             s.slug AS store_slug,
             s.name AS store_name,
+            s.source_type AS source_type,
             ss.pickup_branch_name AS pickup_branch_name,
             ss.branch_address AS branch_address,
             ss.branch_neighborhood AS branch_neighborhood,
@@ -663,10 +1160,18 @@ def get_watchlist_compare(conn: sqlite3.Connection, days: int = 30) -> dict[str,
             else None
         )
 
+        latest_date_str = latest["scraped_date"] if latest is not None else None
+        price_age_days = (
+            max(0, (date.fromisoformat(as_of_date) - date.fromisoformat(latest_date_str)).days)
+            if latest_date_str
+            else None
+        )
+
         offer = {
             "sku_link_id": sku_link_id,
             "store_slug": link["store_slug"],
             "store_name": link["store_name"],
+            "source_type": link["source_type"],
             "sku_id": link["sku_id"],
             "title": link["title"],
             "public_url": link["public_url"],
@@ -677,7 +1182,8 @@ def get_watchlist_compare(conn: sqlite3.Connection, days: int = 30) -> dict[str,
             "longitude": link["longitude"],
             "maps_url": link["maps_url"]
             or build_maps_url(link["latitude"], link["longitude"]),
-            "latest_scraped_date": latest["scraped_date"] if latest is not None else None,
+            "latest_scraped_date": latest_date_str,
+            "price_age_days": price_age_days,
             "in_stock": in_stock,
             "shipping_estimate": latest["shipping_estimate"] if latest is not None else None,
             "in_store_now": bool(latest["in_store_now"]) if latest is not None else False,
@@ -687,11 +1193,14 @@ def get_watchlist_compare(conn: sqlite3.Connection, days: int = 30) -> dict[str,
             "unit_type": latest["unit_type"] if latest is not None else None,
             "wholesale_price": latest["wholesale_price"] if latest is not None else None,
             "wholesale_min_qty": latest["wholesale_min_qty"] if latest is not None else None,
+            "measurement_unit": link["measurement_unit"],
+            "unit_multiplier": float(link["unit_multiplier"] or 1.0),
             "min_30d_price": min_30d_price,
             "min_30d_unit_price": min_30d_unit_price,
             "is_30d_low": is_30d_low,
             "delta_from_30d_low_pct": delta_pct,
             "is_cheapest_offer": False,
+            "is_best_unit_value": False,
         }
         offers_by_product.setdefault(int(link["product_id"]), []).append(offer)
 
@@ -699,6 +1208,7 @@ def get_watchlist_compare(conn: sqlite3.Connection, days: int = 30) -> dict[str,
     for prod in products:
         pid = int(prod["id"])
         offers = offers_by_product.get(pid, [])
+        has_pack_size_variance = _detect_pack_size_variance(offers)
         in_stock_offers = [o for o in offers if o["in_stock"] and o["price"] is not None]
 
         best_offer: dict[str, Any] | None = None
@@ -723,6 +1233,32 @@ def get_watchlist_compare(conn: sqlite3.Connection, days: int = 30) -> dict[str,
                         if best_offer is None:
                             best_offer = o
 
+        unit_priced = [o for o in in_stock_offers if o.get("unit_price") is not None]
+        best_unit_offer: dict[str, Any] | None = None
+        if unit_priced:
+            prod_unit = prod.get("unit_type")
+            if prod_unit and any(o.get("unit_type") == prod_unit for o in unit_priced):
+                comparable = [o for o in unit_priced if o.get("unit_type") == prod_unit]
+            else:
+                present_units = [str(o["unit_type"]) for o in unit_priced if o.get("unit_type")]
+                if len(set(present_units)) <= 1:
+                    comparable = unit_priced
+                else:
+                    counts: dict[str, int] = {}
+                    for ut in present_units:
+                        counts[ut] = counts.get(ut, 0) + 1
+                    max_count = max(counts.values())
+                    tied = [ut for ut, cnt in counts.items() if cnt == max_count]
+                    best_ut = best_offer.get("unit_type") if best_offer else None
+                    target_ut = best_ut if best_ut in tied else tied[0]
+                    comparable = [o for o in unit_priced if o.get("unit_type") == target_ut]
+            min_unit = min(float(o["unit_price"]) for o in comparable)
+            for o in comparable:
+                if float(o["unit_price"]) == min_unit:
+                    o["is_best_unit_value"] = True
+                    if best_unit_offer is None:
+                        best_unit_offer = o
+
         window_mins = [
             float(o["min_30d_price"])
             for o in offers
@@ -730,6 +1266,16 @@ def get_watchlist_compare(conn: sqlite3.Connection, days: int = 30) -> dict[str,
         ]
         product_min_30d = min(window_mins) if window_mins else None
         best_price = best_offer["price"] if best_offer is not None else None
+        best_unit_price = (
+            best_offer["unit_price"]
+            if (best_offer is not None and best_offer["unit_price"] is not None)
+            else (best_unit_offer["unit_price"] if best_unit_offer is not None else None)
+        )
+        best_unit_type = (
+            best_offer["unit_type"]
+            if (best_offer is not None and best_offer["unit_type"] is not None)
+            else (best_unit_offer["unit_type"] if best_unit_offer is not None else None)
+        )
         product_is_30d_low = bool(
             best_price is not None
             and product_min_30d is not None
@@ -742,12 +1288,17 @@ def get_watchlist_compare(conn: sqlite3.Connection, days: int = 30) -> dict[str,
                 "name": prod["name"],
                 "target_query": prod["target_query"],
                 "unit_type": prod["unit_type"],
+                "category": prod["category"],
                 "created_at": prod["created_at"],
                 "best_store_slug": best_offer["store_slug"] if best_offer is not None else None,
                 "best_sku_link_id": best_offer["sku_link_id"] if best_offer is not None else None,
                 "best_price": best_price,
-                "best_unit_price": best_offer["unit_price"] if best_offer is not None else None,
-                "best_unit_type": best_offer["unit_type"] if best_offer is not None else None,
+                "best_unit_price": best_unit_price,
+                "best_unit_type": best_unit_type,
+                "has_pack_size_variance": has_pack_size_variance,
+                "best_unit_value_store_slug": (
+                    best_unit_offer["store_slug"] if best_unit_offer is not None else None
+                ),
                 "product_min_30d_price": product_min_30d,
                 "product_is_30d_low": product_is_30d_low,
                 "offers": offers,
@@ -773,7 +1324,7 @@ def get_product_history(
     cutoff = (date.fromisoformat(local_today()) - timedelta(days=days - 1)).isoformat()
     links = conn.execute(
         """
-        SELECT sl.*, s.slug AS store_slug, s.name AS store_name
+        SELECT sl.*, s.slug AS store_slug, s.name AS store_name, s.source_type AS source_type
         FROM sku_links sl
         JOIN stores s ON s.id = sl.store_id
         WHERE sl.product_id = ?
@@ -828,6 +1379,7 @@ def get_product_history(
                 "sku_link_id": sku_link_id,
                 "store_slug": link["store_slug"],
                 "store_name": link["store_name"],
+                "source_type": link["source_type"],
                 "sku_id": link["sku_id"],
                 "title": link["title"],
                 "min_price": min(in_stock_prices) if in_stock_prices else None,
@@ -841,10 +1393,143 @@ def get_product_history(
         "name": prod["name"],
         "target_query": prod["target_query"],
         "unit_type": prod["unit_type"],
+        "category": prod["category"],
         "days": days,
         "dates": sorted(all_dates),
         "series": series,
     }
+
+
+_GROCERY_SELECT_SQL = """
+SELECT
+    gl.*,
+    p.name AS product_name,
+    p.target_query AS product_target_query
+FROM grocery_list gl
+LEFT JOIN products p ON p.id = gl.product_id
+"""
+
+
+def _hydrate_grocery_row(row: sqlite3.Row) -> dict[str, Any]:
+    item = dict(row)
+    item["checked"] = bool(item["checked"])
+    return item
+
+
+def list_grocery_list(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Return all categorized grocery list items ordered unchecked-first then by id."""
+    rows = conn.execute(f"{_GROCERY_SELECT_SQL} ORDER BY gl.checked ASC, gl.id ASC").fetchall()
+    return [_hydrate_grocery_row(row) for row in rows]
+
+
+def get_grocery_list_item(conn: sqlite3.Connection, item_id: int) -> dict[str, Any] | None:
+    """Return a single grocery list item joined with optional watchlist product metadata."""
+    row = conn.execute(f"{_GROCERY_SELECT_SQL} WHERE gl.id = ?", (item_id,)).fetchone()
+    return _hydrate_grocery_row(row) if row is not None else None
+
+
+def create_grocery_list_item(
+    conn: sqlite3.Connection,
+    *,
+    name: str,
+    category: str | None = None,
+    quantity: int = 1,
+    product_id: int | None = None,
+    checked: bool = False,
+    notes: str | None = None,
+) -> dict[str, Any]:
+    """Insert a categorized grocery list item, inheriting category from linked product if omitted."""
+    prod_row: sqlite3.Row | None = None
+    if product_id is not None:
+        prod_row = conn.execute(
+            "SELECT id, category FROM products WHERE id = ?",
+            (product_id,),
+        ).fetchone()
+        if prod_row is None:
+            raise ValueError(f"Product {product_id} not found")
+
+    effective_category = (
+        category
+        or (prod_row["category"] if prod_row is not None else None)
+        or DEFAULT_GROCERY_CATEGORY
+    )
+    cursor = conn.execute(
+        """
+        INSERT INTO grocery_list (name, category, quantity, product_id, checked, notes)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            name,
+            effective_category,
+            quantity,
+            product_id,
+            1 if checked else 0,
+            notes,
+        ),
+    )
+    assert cursor.lastrowid is not None
+    item = get_grocery_list_item(conn, int(cursor.lastrowid))
+    assert item is not None
+    return item
+
+
+def update_grocery_list_item(
+    conn: sqlite3.Connection,
+    item_id: int,
+    *,
+    fields_set: set[str],
+    name: str | None = None,
+    category: str | None = None,
+    quantity: int | None = None,
+    product_id: int | None = None,
+    checked: bool | None = None,
+    notes: str | None = None,
+) -> dict[str, Any] | None:
+    """Partially update an existing grocery list item and return the hydrated row."""
+    existing = conn.execute(
+        "SELECT id FROM grocery_list WHERE id = ?",
+        (item_id,),
+    ).fetchone()
+    if existing is None:
+        return None
+
+    if "product_id" in fields_set and product_id is not None:
+        prod_row = conn.execute(
+            "SELECT id FROM products WHERE id = ?",
+            (product_id,),
+        ).fetchone()
+        if prod_row is None:
+            raise ValueError(f"Product {product_id} not found")
+
+    updates: list[str] = []
+    params: list[Any] = []
+    for field, value in (
+        ("name", name),
+        ("category", category),
+        ("quantity", quantity),
+        ("product_id", product_id),
+        ("checked", (1 if checked else 0) if checked is not None else None),
+        ("notes", notes),
+    ):
+        if field in fields_set:
+            updates.append(f"{field} = ?")
+            params.append(value)
+
+    if updates:
+        updates.append("updated_at = datetime('now')")
+        params.append(item_id)
+        conn.execute(
+            f"UPDATE grocery_list SET {', '.join(updates)} WHERE id = ?",
+            params,
+        )
+
+    return get_grocery_list_item(conn, item_id)
+
+
+def delete_grocery_list_item(conn: sqlite3.Connection, item_id: int) -> bool:
+    """Delete a grocery list item by id, returning True if a row was removed."""
+    cursor = conn.execute("DELETE FROM grocery_list WHERE id = ?", (item_id,))
+    return cursor.rowcount > 0
 
 
 def list_active_sku_links(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -855,7 +1540,8 @@ def list_active_sku_links(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             sl.*,
             s.slug AS store_slug,
             s.name AS store_name,
-            s.base_url AS base_url
+            s.base_url AS base_url,
+            s.source_type AS source_type
         FROM sku_links sl
         JOIN stores s ON s.id = sl.store_id
         ORDER BY s.id ASC, sl.id ASC

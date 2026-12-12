@@ -1,31 +1,31 @@
 {
-  "iteration_id": "iter-2026-12-12-10",
-  "base_commit": "e85cdb8fa75b3d777cd30e1631f782b6c81d9fa4",
-  "goal": "S1C-4: Batch VTEX orderForms/simulation (quote_pickup_batch), lifespan httpx.AsyncClient pool, 5-min search TTL cache + AbortController, and concurrent store-batched watchlist scraping",
+  "iteration_id": "iter-2026-12-12-13",
+  "base_commit": "7c95152e933332d4e54037dcd1205556415385e8",
+  "goal": "S1C-7 + S1C-8: In-Store Aisle Checklist, Pack-Size Best-Unit-Value Callouts, Pickup/Delivery Fee & Min-Order Rules, and UTF-8 BOM CSV Expense Export",
   "status": "completed",
   "checkpoints": {
     "planner-architect-agent": {
-      "iteration_id": "iter-2026-12-12-10",
+      "iteration_id": "iter-2026-12-12-13",
       "status": "completed",
-      "summary": "Added S1C-4 to milestones.md and wrote iter-2026-12-12-10 contract in utils/plan/current-iteration.md covering quote_pickup_batch, shared httpx pool, search TTL cache + AbortController, and concurrent store-batched watchlist scraping."
+      "summary": "Wrote complete S1C-7 + S1C-8 (iter-2026-12-12-13) vertical-slice contract in utils/plan/current-iteration.md."
     },
     "backend-agent": {
-      "iteration_id": "iter-2026-12-12-10",
+      "iteration_id": "iter-2026-12-12-13",
       "status": "completed",
-      "summary": "Implemented quote_pickup_batch (15-SKU chunking), lifespan httpx.AsyncClient pool, 5-min search TTL cache, concurrent store-batched run_watchlist_scrape(), and composite SQLite indexes; 70 passed offline."
+      "summary": "Implemented S1C-7 pack-size variance/best-unit-value, S1C-8 store fee rules & transport_cost_per_km Expand-Contract migrations, GET /api/stores, PATCH /api/stores/{slug}/rules, landed-cost simulate_split_cart, POST /api/cart/export-csv (UTF-8 BOM + centavo reconciliation), and backend tests (84 passed non-frontend)."
     },
     "frontend-agent": {
-      "iteration_id": "iter-2026-12-12-10",
+      "iteration_id": "iter-2026-12-12-13",
       "status": "completed",
-      "summary": "Implemented AbortController cancellation and signal forwarding in frontend/js/{api,search}.js; 6 passed in test_frontend.py, design_audit_gate.py exit 0."
+      "summary": "Implemented S1C-7 Best Unit Value/Different Pack Size badges & Store->Aisle checklist.js, S1C-8 Pickup/Delivery ui-select, transport toggle, Store Rules modal, min-order warnings, CSV export button, and Node DOM-mock tests (15 passed, design_audit_gate.py exit 0)."
     },
     "test-runner-agent": {
-      "iteration_id": "iter-2026-12-12-10",
+      "iteration_id": "iter-2026-12-12-13",
       "status": "completed",
-      "summary": "Verified offline suite (.venv/bin/pytest -v: 70 passed, 4 deselected), design_audit_gate.py (exit 0), and memory_check.py (exit 0)."
+      "summary": "Verified offline suite (.venv/bin/pytest -v: 99 passed, 4 deselected), design_audit_gate.py (exit 0), node --check (exit 0), and memory_check.py (exit 0)."
     },
     "critic-agent": {
-      "iteration_id": "iter-2026-12-12-10",
+      "iteration_id": "iter-2026-12-12-13",
       "status": "completed",
       "summary": "Gate 2 review APPROVE (spec_axis=PASS, standards_axis=PASS, veto_reasons=[])."
     }

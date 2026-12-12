@@ -28,7 +28,17 @@
                 </div>
             </div>
 
-            <div class="flex flex-wrap items-center gap-3">
+            <div class="flex flex-wrap items-center gap-2.5">
+                <button
+                    id="home-settings-btn"
+                    type="button"
+                    class="scout-btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs"
+                    title="Configure home origin address and coordinates for travel estimates"
+                >
+                    <i data-lucide="home" class="h-3.5 w-3.5 text-emerald-400"></i>
+                    <span id="home-origin-label" class="max-w-[180px] truncate">R. Barão de Nepomuceno, 38</span>
+                </button>
+
                 <form id="cep-form" class="flex items-center gap-2" autocomplete="off">
                     <label for="cep-input" class="text-xs font-medium text-slate-400">CEP</label>
                     <input
@@ -47,6 +57,15 @@
                 <div id="session-badges" class="flex flex-wrap items-center gap-1.5 text-xs"></div>
 
                 <button
+                    id="add-manual-store-btn"
+                    type="button"
+                    class="scout-btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-sky-300"
+                >
+                    <i data-lucide="store" class="h-3.5 w-3.5"></i>
+                    <span>+ Add Local Market</span>
+                </button>
+
+                <button
                     id="run-scrape-btn"
                     type="button"
                     class="scout-btn-primary inline-flex items-center gap-1.5 px-3.5 py-1.5 text-sm"
@@ -60,8 +79,8 @@
         <!-- Toast / Status Banner -->
         <div id="status-banner" class="hidden rounded-lg border px-4 py-2.5 text-sm" role="status" aria-live="polite"></div>
 
-        <!-- Panel 1: Live Click & Collect Search & Pin (S1C-1) -->
-        <section class="scout-panel p-4 sm:p-5" aria-labelledby="search-heading">
+        <!-- Panel 1: Live Click & Collect Search & Pin (S1C-1 / S1C-5) -->
+        <section id="search-section" class="scout-panel p-4 sm:p-5" aria-labelledby="search-heading">
             <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <div>
                     <h2 id="search-heading" class="text-base font-semibold text-slate-100">
@@ -107,13 +126,109 @@
                 </button>
             </form>
 
+            <div id="search-controls" class="mt-3 flex flex-wrap items-center gap-3 border-t border-slate-800/80 pt-3">
+                <div class="relative min-w-[200px] flex-1">
+                    <input
+                        id="search-text-filter"
+                        name="filter"
+                        type="search"
+                        placeholder="Filter cached results by brand, keyword, or store (accent-insensitive)..."
+                        autocomplete="off"
+                        class="scout-input w-full px-3 py-1.5 text-xs"
+                    >
+                </div>
+
+                <label class="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-300 select-none">
+                    <input
+                        id="search-wholesale-only"
+                        type="checkbox"
+                        autocomplete="off"
+                        class="h-4 w-4 rounded border-slate-600 bg-slate-900 text-emerald-500 focus:ring-emerald-500"
+                    >
+                    <span>Wholesale deals only</span>
+                </label>
+
+                <div id="search-sort-container" class="w-60 shrink-0"></div>
+            </div>
+
+            <div id="search-linking-hint" class="mt-2 hidden flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs"></div>
+
             <div id="search-errors" class="mt-3 hidden space-y-1 text-xs text-amber-300"></div>
             <div id="search-meta" class="mt-3 hidden text-xs text-slate-400"></div>
             <div id="search-results" class="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3"></div>
         </section>
 
+        <!-- Panel 1.5: Categorized Grocery List (S1C-5) -->
+        <section id="grocery-list-panel" class="scout-panel p-4 sm:p-5" aria-labelledby="grocery-list-heading">
+            <div class="mb-3 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                    <h2 id="grocery-list-heading" class="text-base font-semibold text-slate-100">
+                        Categorized Grocery List
+                    </h2>
+                    <p id="grocery-list-summary" class="text-xs text-slate-400">
+                        Organize items by Brazilian supermarket aisle, search deals, and simulate your Click &amp; Collect basket.
+                    </p>
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                    <button
+                        id="grocery-simulate-btn"
+                        type="button"
+                        class="scout-btn-primary inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs"
+                    >
+                        <i data-lucide="calculator" class="h-3.5 w-3.5"></i>
+                        <span>Simulate Full List</span>
+                    </button>
+                </div>
+            </div>
+
+            <form id="grocery-add-form" class="mb-3 grid grid-cols-1 gap-2 sm:grid-cols-12 sm:items-center" autocomplete="off">
+                <div class="sm:col-span-4">
+                    <input
+                        id="grocery-item-name"
+                        name="item_name"
+                        type="text"
+                        placeholder="Add grocery item (e.g. Café Pilão 500g, Leite)..."
+                        autocomplete="off"
+                        required
+                        class="scout-input w-full px-3 py-1.5 text-xs"
+                    >
+                </div>
+                <div id="grocery-item-category-container" class="sm:col-span-3"></div>
+                <div class="sm:col-span-1">
+                    <input
+                        id="grocery-item-qty"
+                        name="quantity"
+                        type="number"
+                        min="1"
+                        max="99"
+                        value="1"
+                        aria-label="Quantity"
+                        autocomplete="off"
+                        class="scout-input tabular-nums w-full px-2.5 py-1.5 text-xs text-center"
+                    >
+                </div>
+                <div id="grocery-item-product-container" class="sm:col-span-3"></div>
+                <div class="sm:col-span-1">
+                    <button
+                        id="grocery-add-btn"
+                        type="submit"
+                        class="scout-btn-secondary inline-flex w-full items-center justify-center gap-1 px-3 py-1.5 text-xs font-medium text-emerald-300"
+                    >
+                        <i data-lucide="plus" class="h-3.5 w-3.5"></i>
+                        <span>Add</span>
+                    </button>
+                </div>
+            </form>
+
+            <div id="grocery-category-pills" class="mb-3 flex flex-wrap items-center gap-1.5"></div>
+            <div id="grocery-list-groups" class="space-y-3"></div>
+            <div id="grocery-list-empty" class="hidden py-6 text-center text-xs text-slate-400">
+                Your grocery list is empty. Add items above by Brazilian aisle category to track deals and simulate a full shop.
+            </div>
+        </section>
+
         <!-- Panel 2: Watchlist Comparison Table (S1C-2) -->
-        <section class="scout-panel p-4 sm:p-5" aria-labelledby="compare-heading">
+        <section id="compare-section" class="scout-panel p-4 sm:p-5" aria-labelledby="compare-heading">
             <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <div>
                     <h2 id="compare-heading" class="text-base font-semibold text-slate-100">
@@ -123,7 +238,15 @@
                         30-day low tracking &amp; normalized unit prices (R$/kg, R$/L, R$/un)
                     </p>
                 </div>
-                <div class="flex items-center gap-2">
+                <div class="flex flex-wrap items-center gap-2">
+                    <button
+                        id="open-manual-price-btn"
+                        type="button"
+                        class="scout-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-sky-300"
+                    >
+                        <i data-lucide="tag" class="h-3.5 w-3.5"></i>
+                        <span>Log Manual Price</span>
+                    </button>
                     <button
                         id="add-all-cart-btn"
                         type="button"
@@ -177,18 +300,31 @@
         </section>
 
         <!-- Panel 4: Click & Collect Split-Cart Simulator (S1C-3) -->
-        <section class="scout-panel p-4 sm:p-5" aria-labelledby="cart-heading">
+        <section id="cart-section" class="scout-panel p-4 sm:p-5" aria-labelledby="cart-heading">
             <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
                 <div>
                     <h2 id="cart-heading" class="text-base font-semibold text-slate-100">
                         Click &amp; Collect Split-Cart Simulator
                     </h2>
                     <p class="text-xs text-slate-400">
-                        Compare single-store pickup vs. optimal multi-store split with wholesale tier discounts.
+                        Compare single-store vs. optimal multi-store landed total with wholesale tiers, transport/delivery fees &amp; min-order checks.
                     </p>
                 </div>
 
-                <div class="flex flex-wrap items-center gap-4">
+                <div class="flex flex-wrap items-center gap-3">
+                    <div id="cart-fulfillment-container" class="w-48 shrink-0"></div>
+
+                    <label class="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-300 select-none">
+                        <input
+                            id="cart-include-transport"
+                            type="checkbox"
+                            checked
+                            autocomplete="off"
+                            class="h-4 w-4 rounded border-slate-600 bg-slate-900 text-emerald-500 focus:ring-emerald-500"
+                        >
+                        <span>Include Fuel/Transport Cost</span>
+                    </label>
+
                     <label class="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-300 select-none">
                         <input
                             id="cart-in-store-only"
@@ -209,6 +345,24 @@
                         >
                         <span>Apply Wholesale Tiers</span>
                     </label>
+
+                    <button
+                        id="open-store-rules-btn"
+                        type="button"
+                        class="scout-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
+                    >
+                        <i data-lucide="sliders-horizontal" class="h-3.5 w-3.5 text-sky-400"></i>
+                        <span>Store Fee Rules</span>
+                    </button>
+
+                    <button
+                        id="cart-export-csv-btn"
+                        type="button"
+                        class="scout-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs text-emerald-300"
+                    >
+                        <i data-lucide="download" class="h-3.5 w-3.5"></i>
+                        <span>Export CSV</span>
+                    </button>
                 </div>
             </div>
 
@@ -239,6 +393,423 @@
                 </div>
             </div>
         </section>
+
+        <!-- Panel 5: Mobile-Friendly In-Store Shopping Checklist (S1C-7) -->
+        <section id="checklist-section" class="scout-panel p-4 sm:p-5" aria-labelledby="checklist-heading">
+            <div class="mb-3 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                    <h2 id="checklist-heading" class="text-base font-semibold text-slate-100">
+                        In-Store Shopping Checklist
+                    </h2>
+                    <p class="text-xs text-slate-400">
+                        Tap items off by store and supermarket aisle while shopping in BH.
+                    </p>
+                </div>
+                <div class="flex flex-wrap items-center gap-3">
+                    <div id="checklist-counters" class="tabular-nums text-xs font-medium text-slate-300"></div>
+                    <button
+                        id="checklist-clear-checks-btn"
+                        type="button"
+                        class="scout-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
+                    >
+                        <i data-lucide="rotate-ccw" class="h-3.5 w-3.5"></i>
+                        <span>Reset Checks</span>
+                    </button>
+                </div>
+            </div>
+            <div id="checklist-groups" class="space-y-4"></div>
+            <div id="checklist-empty" class="py-6 text-center text-xs text-slate-400">
+                Simulate a basket above to generate your store-by-store aisle shopping checklist.
+            </div>
+        </section>
+    </div>
+
+    <!-- Modal: Home Origin Settings (S1C-6) -->
+    <div id="home-settings-modal" class="scout-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="home-settings-title">
+        <div class="scout-modal space-y-4">
+            <div class="flex items-center justify-between gap-2">
+                <h2 id="home-settings-title" class="text-base font-semibold text-slate-100">Home Origin Settings</h2>
+                <span class="text-[11px] text-slate-400">Used for BH drive estimates &amp; split-cart detours</span>
+            </div>
+            <form id="home-settings-form" class="space-y-3" autocomplete="off">
+                <div>
+                    <label for="home-address-input" class="mb-1 block text-xs font-medium text-slate-300">Home Address</label>
+                    <input
+                        id="home-address-input"
+                        name="home_address"
+                        type="text"
+                        value="R. Barão de Nepomuceno, 38, Belo Horizonte - MG"
+                        placeholder="R. Barão de Nepomuceno, 38, Belo Horizonte - MG"
+                        autocomplete="off"
+                        required
+                        class="scout-input w-full px-3 py-1.5 text-sm"
+                    >
+                </div>
+                <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <div>
+                        <label for="home-cep-input" class="mb-1 block text-xs font-medium text-slate-300">Home CEP</label>
+                        <input
+                            id="home-cep-input"
+                            name="cep"
+                            type="text"
+                            inputmode="numeric"
+                            maxlength="9"
+                            value="31270110"
+                            placeholder="31270110"
+                            autocomplete="off"
+                            required
+                            class="scout-input tabular-nums w-full px-3 py-1.5 text-sm"
+                        >
+                    </div>
+                    <div>
+                        <label for="home-lat-input" class="mb-1 block text-xs font-medium text-slate-300">Latitude</label>
+                        <input
+                            id="home-lat-input"
+                            name="home_lat"
+                            type="number"
+                            step="any"
+                            value="-19.8659"
+                            autocomplete="off"
+                            required
+                            class="scout-input tabular-nums w-full px-3 py-1.5 text-sm"
+                        >
+                    </div>
+                    <div>
+                        <label for="home-lng-input" class="mb-1 block text-xs font-medium text-slate-300">Longitude</label>
+                        <input
+                            id="home-lng-input"
+                            name="home_lng"
+                            type="number"
+                            step="any"
+                            value="-43.9721"
+                            autocomplete="off"
+                            required
+                            class="scout-input tabular-nums w-full px-3 py-1.5 text-sm"
+                        >
+                    </div>
+                </div>
+                <div>
+                    <label for="home-transport-cost-input" class="mb-1 block text-xs font-medium text-slate-300">Fuel / Transport Cost (R$/km)</label>
+                    <input
+                        id="home-transport-cost-input"
+                        name="transport_cost_per_km"
+                        type="number"
+                        step="0.05"
+                        min="0"
+                        max="100"
+                        value="1.20"
+                        autocomplete="off"
+                        required
+                        class="scout-input tabular-nums w-full px-3 py-1.5 text-sm"
+                    >
+                </div>
+                <div class="flex items-center justify-end gap-2 pt-2">
+                    <button id="home-settings-cancel-btn" type="button" class="scout-btn-secondary px-3 py-1.5 text-xs">Cancel</button>
+                    <button id="home-settings-save-btn" type="submit" class="scout-btn-primary px-3.5 py-1.5 text-xs">Save Origin</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Modal: Add Local Market (S1C-6) -->
+    <div id="manual-store-modal" class="scout-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="manual-store-title">
+        <div class="scout-modal space-y-4">
+            <div class="flex items-center justify-between gap-2">
+                <h2 id="manual-store-title" class="text-base font-semibold text-slate-100">Add Local Market</h2>
+                <span class="scout-badge scout-badge-manual">Manual Store</span>
+            </div>
+            <form id="manual-store-form" class="space-y-3" autocomplete="off">
+                <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                        <label for="manual-store-name" class="mb-1 block text-xs font-medium text-slate-300">Market Name</label>
+                        <input
+                            id="manual-store-name"
+                            name="name"
+                            type="text"
+                            placeholder="e.g. Hortifrúti Pampulha"
+                            autocomplete="off"
+                            required
+                            class="scout-input w-full px-3 py-1.5 text-sm"
+                        >
+                    </div>
+                    <div>
+                        <label for="manual-store-branch" class="mb-1 block text-xs font-medium text-slate-300">Branch Label (optional)</label>
+                        <input
+                            id="manual-store-branch"
+                            name="branch_name"
+                            type="text"
+                            placeholder="e.g. Unidade Liberdade"
+                            autocomplete="off"
+                            class="scout-input w-full px-3 py-1.5 text-sm"
+                        >
+                    </div>
+                </div>
+                <div>
+                    <label for="manual-store-address" class="mb-1 block text-xs font-medium text-slate-300">Street Address (optional)</label>
+                    <input
+                        id="manual-store-address"
+                        name="branch_address"
+                        type="text"
+                        placeholder="Rua..."
+                        autocomplete="off"
+                        class="scout-input w-full px-3 py-1.5 text-sm"
+                    >
+                </div>
+                <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                        <label for="manual-store-neighborhood" class="mb-1 block text-xs font-medium text-slate-300">Neighborhood (optional)</label>
+                        <input
+                            id="manual-store-neighborhood"
+                            name="branch_neighborhood"
+                            type="text"
+                            placeholder="e.g. Liberdade"
+                            autocomplete="off"
+                            class="scout-input w-full px-3 py-1.5 text-sm"
+                        >
+                    </div>
+                    <div>
+                        <label for="manual-store-cep" class="mb-1 block text-xs font-medium text-slate-300">CEP</label>
+                        <input
+                            id="manual-store-cep"
+                            name="cep"
+                            type="text"
+                            inputmode="numeric"
+                            maxlength="9"
+                            value="31270110"
+                            placeholder="31270110"
+                            autocomplete="off"
+                            required
+                            class="scout-input tabular-nums w-full px-3 py-1.5 text-sm"
+                        >
+                    </div>
+                </div>
+                <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                        <label for="manual-store-lat" class="mb-1 block text-xs font-medium text-slate-300">Latitude (optional)</label>
+                        <input
+                            id="manual-store-lat"
+                            name="latitude"
+                            type="number"
+                            step="any"
+                            placeholder="-19.86"
+                            autocomplete="off"
+                            class="scout-input tabular-nums w-full px-3 py-1.5 text-sm"
+                        >
+                    </div>
+                    <div>
+                        <label for="manual-store-lng" class="mb-1 block text-xs font-medium text-slate-300">Longitude (optional)</label>
+                        <input
+                            id="manual-store-lng"
+                            name="longitude"
+                            type="number"
+                            step="any"
+                            placeholder="-43.97"
+                            autocomplete="off"
+                            class="scout-input tabular-nums w-full px-3 py-1.5 text-sm"
+                        >
+                    </div>
+                </div>
+                <div class="flex items-center justify-end gap-2 pt-2">
+                    <button id="manual-store-cancel-btn" type="button" class="scout-btn-secondary px-3 py-1.5 text-xs">Cancel</button>
+                    <button id="manual-store-save-btn" type="submit" class="scout-btn-primary px-3.5 py-1.5 text-xs">Add Market</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Modal: Log / Edit Manual Price (S1C-6) -->
+    <div id="manual-price-modal" class="scout-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="manual-price-heading">
+        <div class="scout-modal space-y-4">
+            <div class="flex items-center justify-between gap-2">
+                <h2 id="manual-price-heading" class="text-base font-semibold text-slate-100">Log / Edit Manual Price</h2>
+                <span class="scout-badge scout-badge-manual">Manual Snapshot</span>
+            </div>
+            <form id="manual-price-form" class="space-y-3" autocomplete="off">
+                <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                        <span class="mb-1 block text-xs font-medium text-slate-300">Local Market</span>
+                        <div id="manual-price-store-container"></div>
+                    </div>
+                    <div>
+                        <span class="mb-1 block text-xs font-medium text-slate-300">Watchlist Product</span>
+                        <div id="manual-price-product-container"></div>
+                    </div>
+                </div>
+
+                <div id="manual-price-product-name-wrap" class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                        <label for="manual-price-product-name" class="mb-1 block text-xs font-medium text-slate-300">New Product Name</label>
+                        <input
+                            id="manual-price-product-name"
+                            name="product_name"
+                            type="text"
+                            placeholder="e.g. Tomate Italiano 1kg"
+                            autocomplete="off"
+                            class="scout-input w-full px-3 py-1.5 text-sm"
+                        >
+                    </div>
+                    <div>
+                        <span class="mb-1 block text-xs font-medium text-slate-300">Aisle Category</span>
+                        <div id="manual-price-category-container"></div>
+                    </div>
+                </div>
+
+                <div>
+                    <label for="manual-price-title" class="mb-1 block text-xs font-medium text-slate-300">Store Shelf Label / Package Title (optional)</label>
+                    <input
+                        id="manual-price-title"
+                        name="title"
+                        type="text"
+                        placeholder="e.g. Arroz Camil Tipo 1 5kg"
+                        autocomplete="off"
+                        class="scout-input w-full px-3 py-1.5 text-sm"
+                    >
+                </div>
+
+                <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <div>
+                        <label for="manual-price-value" class="mb-1 block text-xs font-medium text-slate-300">Price (R$)</label>
+                        <input
+                            id="manual-price-value"
+                            name="price"
+                            type="number"
+                            step="0.01"
+                            min="0.01"
+                            placeholder="24.90"
+                            autocomplete="off"
+                            required
+                            class="scout-input tabular-nums w-full px-3 py-1.5 text-sm"
+                        >
+                    </div>
+                    <div>
+                        <span class="mb-1 block text-xs font-medium text-slate-300">Unit Type</span>
+                        <div id="manual-price-unit-type-container"></div>
+                    </div>
+                    <div>
+                        <label for="manual-price-date" class="mb-1 block text-xs font-medium text-slate-300">Observed Date</label>
+                        <input
+                            id="manual-price-date"
+                            name="scraped_date"
+                            type="date"
+                            autocomplete="off"
+                            class="scout-input tabular-nums w-full px-3 py-1.5 text-sm"
+                        >
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                        <label for="manual-price-wholesale-value" class="mb-1 block text-xs font-medium text-slate-300">Wholesale Price (optional)</label>
+                        <input
+                            id="manual-price-wholesale-value"
+                            name="wholesale_price"
+                            type="number"
+                            step="0.01"
+                            min="0.01"
+                            placeholder="21.90"
+                            autocomplete="off"
+                            class="scout-input tabular-nums w-full px-3 py-1.5 text-sm"
+                        >
+                    </div>
+                    <div>
+                        <label for="manual-price-wholesale-qty" class="mb-1 block text-xs font-medium text-slate-300">Min Wholesale Qty (optional)</label>
+                        <input
+                            id="manual-price-wholesale-qty"
+                            name="wholesale_min_qty"
+                            type="number"
+                            min="2"
+                            max="999"
+                            placeholder="3"
+                            autocomplete="off"
+                            class="scout-input tabular-nums w-full px-3 py-1.5 text-sm"
+                        >
+                    </div>
+                </div>
+
+                <div class="flex items-center justify-end gap-2 pt-2">
+                    <button id="manual-price-cancel-btn" type="button" class="scout-btn-secondary px-3 py-1.5 text-xs">Cancel</button>
+                    <button id="manual-price-save-btn" type="submit" class="scout-btn-primary px-3.5 py-1.5 text-xs">Save Manual Price</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Modal: Store Fee & Min-Order Rules (S1C-8) -->
+    <div id="store-rules-modal" class="scout-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="store-rules-heading">
+        <div class="scout-modal space-y-4">
+            <div class="flex items-center justify-between gap-2">
+                <h2 id="store-rules-heading" class="text-base font-semibold text-slate-100">Store Fee &amp; Min-Order Rules</h2>
+                <span class="text-[11px] text-slate-400">Used for landed-cost split-cart simulation</span>
+            </div>
+            <form id="store-rules-form" class="space-y-3" autocomplete="off">
+                <div>
+                    <span class="mb-1 block text-xs font-medium text-slate-300">Store</span>
+                    <div id="store-rules-store-container"></div>
+                </div>
+                <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                        <label for="store-rules-min-pickup" class="mb-1 block text-xs font-medium text-slate-300">Min Order — Pickup (R$)</label>
+                        <input
+                            id="store-rules-min-pickup"
+                            name="min_order_pickup"
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value="0.00"
+                            autocomplete="off"
+                            required
+                            class="scout-input tabular-nums w-full px-3 py-1.5 text-sm"
+                        >
+                    </div>
+                    <div>
+                        <label for="store-rules-min-delivery" class="mb-1 block text-xs font-medium text-slate-300">Min Order — Delivery (R$)</label>
+                        <input
+                            id="store-rules-min-delivery"
+                            name="min_order_delivery"
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value="0.00"
+                            autocomplete="off"
+                            required
+                            class="scout-input tabular-nums w-full px-3 py-1.5 text-sm"
+                        >
+                    </div>
+                </div>
+                <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                        <label for="store-rules-base-delivery" class="mb-1 block text-xs font-medium text-slate-300">Base Delivery Fee (R$, optional)</label>
+                        <input
+                            id="store-rules-base-delivery"
+                            name="base_delivery_fee"
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            placeholder="Blank for none"
+                            autocomplete="off"
+                            class="scout-input tabular-nums w-full px-3 py-1.5 text-sm"
+                        >
+                    </div>
+                    <div>
+                        <label for="store-rules-free-above" class="mb-1 block text-xs font-medium text-slate-300">Free Delivery Above (R$, optional)</label>
+                        <input
+                            id="store-rules-free-above"
+                            name="free_delivery_above"
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            placeholder="Blank for none"
+                            autocomplete="off"
+                            class="scout-input tabular-nums w-full px-3 py-1.5 text-sm"
+                        >
+                    </div>
+                </div>
+                <div class="flex items-center justify-end gap-2 pt-2">
+                    <button id="store-rules-cancel-btn" type="button" class="scout-btn-secondary px-3 py-1.5 text-xs">Cancel</button>
+                    <button id="store-rules-save-btn" type="submit" class="scout-btn-primary px-3.5 py-1.5 text-xs">Save Rules</button>
+                </div>
+            </form>
+        </div>
     </div>
 
     <script type="module" src="js/dashboard.js"></script>
