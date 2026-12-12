@@ -7,6 +7,7 @@ const state = {
     stores: [],
     sessions: [],
     search: {
+        cep: "31270110",
         query: "",
         selectedStores: [],
         inStoreOnly: false,

@@ -1079,3 +1079,375 @@ def test_four_store_sessions_search_and_wholesale_split_cart() -> None:
             assert arroz_line["line_subtotal"] == 68.70
     finally:
         app.dependency_overrides.clear()
+
+
+def test_store_session_location_and_cart_simulate_propagation(isolated_db_path: Path) -> None:
+    """Branch location metadata propagates through PUT/GET sessions, /api/search, and /api/cart/simulate."""
+    from backend.database import local_today
+    from backend.main import get_adapter_factory
+    from backend.scrapers.base import CatalogCandidate, PickupQuote, StoreSessionConfig
+
+    class LocationFakeAdapter:
+        def __init__(self, slug: str, base_url: str) -> None:
+            self.slug = slug
+            self.base_url = base_url
+
+        async def resolve_pickup_session(
+            self, cep: str, pickup_point_id: str | None = None
+        ) -> StoreSessionConfig:
+            return StoreSessionConfig(
+                store_slug=self.slug,
+                base_url=self.base_url,
+                cep=cep,
+                pickup_point_id=f"{self.slug}-pp",
+                pickup_branch_name=f"{self.slug.title()} Pampulha",
+                branch_address=f"Av. Carlos Luz, 100 - {self.slug}",
+                branch_neighborhood="Pampulha",
+                latitude=-19.8654,
+                longitude=-43.9632,
+                maps_url="https://www.google.com/maps/search/?api=1&query=-19.8654,-43.9632",
+            )
+
+        async def search_catalog(
+            self, query: str, session: StoreSessionConfig, limit: int = 10
+        ) -> list[CatalogCandidate]:
+            return [
+                CatalogCandidate(
+                    sku_id=f"{self.slug}-arroz",
+                    product_id=f"{self.slug}-p1",
+                    title="Arroz 5kg",
+                    measurement_unit="kg",
+                    unit_multiplier=5.0,
+                )
+            ]
+
+        async def quote_pickup(
+            self, candidate: CatalogCandidate, session: StoreSessionConfig, quantity: int = 1
+        ) -> PickupQuote:
+            price = 19.90 if self.slug == "carrefour" else 22.90
+            return PickupQuote(
+                store_slug=self.slug,
+                sku_id=candidate.sku_id,
+                seller_id="1",
+                pickup_point_id=session.pickup_point_id,
+                pickup_branch_name=session.pickup_branch_name,
+                in_stock=True,
+                shipping_estimate="2h",
+                in_store_now=True,
+                price=price,
+                unit_price=round(price / 5.0, 2),
+                unit_type="kg",
+                scraped_date=local_today(),
+            )
+
+    app.dependency_overrides[get_adapter_factory] = lambda: LocationFakeAdapter
+    try:
+        with TestClient(app) as client:
+            put_resp = client.put(
+                "/api/stores/sessions/carrefour",
+                json={
+                    "cep": "31270110",
+                    "pickup_point_id": "pp-crf",
+                    "pickup_branch_name": "Carrefour Pampulha",
+                    "branch_address": "Av. Presidente Carlos Luz, 4000",
+                    "branch_neighborhood": "Pampulha",
+                    "latitude": -19.8654,
+                    "longitude": -43.9632,
+                },
+            )
+            assert put_resp.status_code == 200
+            put_data = put_resp.json()
+            assert put_data["branch_address"] == "Av. Presidente Carlos Luz, 4000"
+            assert put_data["branch_neighborhood"] == "Pampulha"
+            assert put_data["latitude"] == -19.8654
+            assert put_data["longitude"] == -43.9632
+            assert (
+                put_data["maps_url"]
+                == "https://www.google.com/maps/search/?api=1&query=-19.8654,-43.9632"
+            )
+
+            # CEP change clears stale location fields
+            cep_reset_resp = client.put(
+                "/api/stores/sessions/carrefour",
+                json={"cep": "30130151"},
+            )
+            assert cep_reset_resp.status_code == 200
+            reset_data = cep_reset_resp.json()
+            assert reset_data["branch_address"] is None
+            assert reset_data["branch_neighborhood"] is None
+            assert reset_data["latitude"] is None
+            assert reset_data["longitude"] is None
+            assert reset_data["maps_url"] is None
+
+            # GET /api/search resolves and persists location metadata
+            search_resp = client.get(
+                "/api/search",
+                params={"q": "arroz 5kg", "cep": "31270110", "stores": "carrefour,supernosso"},
+            )
+            assert search_resp.status_code == 200
+
+            sessions_resp = client.get("/api/stores/sessions")
+            assert sessions_resp.status_code == 200
+            by_slug = {s["store_slug"]: s for s in sessions_resp.json()}
+            assert by_slug["carrefour"]["branch_neighborhood"] == "Pampulha"
+            assert (
+                by_slug["supernosso"]["maps_url"]
+                == "https://www.google.com/maps/search/?api=1&query=-19.8654,-43.9632"
+            )
+
+            # Pin and simulate cart -> store_groups & best_single_store include location metadata
+            pin_resp = client.post(
+                "/api/watchlist/pin",
+                json={
+                    "name": "Arroz 5kg",
+                    "target_query": "arroz 5kg",
+                    "unit_type": "kg",
+                    "sku": {
+                        "store_slug": "carrefour",
+                        "sku_id": "carrefour-arroz",
+                        "title": "Arroz 5kg",
+                        "in_stock": True,
+                        "price": 19.90,
+                        "unit_price": 3.98,
+                        "unit_type": "kg",
+                        "shipping_estimate": "2h",
+                        "in_store_now": True,
+                    },
+                },
+            )
+            assert pin_resp.status_code == 201
+            prod_id = pin_resp.json()["id"]
+
+            sim_resp = client.post(
+                "/api/cart/simulate",
+                json={"items": [{"product_id": prod_id, "quantity": 1}]},
+            )
+            assert sim_resp.status_code == 200
+            sim_data = sim_resp.json()
+            best_single = sim_data["best_single_store"]
+            assert best_single["branch_neighborhood"] == "Pampulha"
+            assert (
+                best_single["maps_url"]
+                == "https://www.google.com/maps/search/?api=1&query=-19.8654,-43.9632"
+            )
+            group = sim_data["optimal_split"]["store_groups"][0]
+            assert group["branch_address"] == "Av. Carlos Luz, 100 - carrefour"
+            assert group["branch_neighborhood"] == "Pampulha"
+            assert (
+                group["maps_url"]
+                == "https://www.google.com/maps/search/?api=1&query=-19.8654,-43.9632"
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_lifespan_initializes_shared_http_pool_and_injects_vtex_adapter() -> None:
+    import httpx
+    from starlette.requests import Request
+
+    from backend.main import app, get_adapter_factory
+    from backend.scrapers.vtex import VtexAdapter
+
+    with TestClient(app) as client:
+        pool = getattr(app.state, "http_client", None)
+        assert isinstance(pool, httpx.AsyncClient)
+        assert pool._transport._pool._max_connections == 40  # type: ignore[attr-defined]
+        assert pool._transport._pool._max_keepalive_connections == 20  # type: ignore[attr-defined]
+
+        # Build a minimal ASGI Request attached to app to exercise get_adapter_factory(request)
+        req = Request({"type": "http", "app": app, "headers": []})
+        factory = get_adapter_factory(req)
+        adapter = factory("carrefour", "https://carrefourbrfood.vtexcommercestable.com.br")
+        assert isinstance(adapter, VtexAdapter)
+        assert adapter._client is pool
+
+        # Sanity check health endpoint works with lifespan active
+        assert client.get("/api/health").status_code == 200
+
+    assert getattr(app.state, "http_client", None) is None
+    assert pool.is_closed
+
+
+def test_search_cache_ttl_lru_refresh_and_session_invalidation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import backend.main as main_mod
+    from backend.main import app, get_adapter_factory
+    from backend.scrapers.base import CatalogCandidate, PickupQuote, StoreSessionConfig
+
+    calls: list[tuple[str, str]] = []
+
+    class CountingAdapter:
+        def __init__(self, store_slug: str, base_url: str) -> None:
+            self.slug = store_slug
+            self.base_url = base_url
+
+        async def resolve_pickup_session(
+            self, cep: str, pickup_point_id: str | None = None
+        ) -> StoreSessionConfig:
+            return StoreSessionConfig(
+                store_slug=self.slug,
+                base_url=self.base_url,
+                cep=cep,
+                pickup_point_id=f"pp-{self.slug}",
+                pickup_branch_name=f"Branch {self.slug}",
+            )
+
+        async def search_catalog(
+            self, query: str, session: StoreSessionConfig, limit: int = 10
+        ) -> list[CatalogCandidate]:
+            calls.append((self.slug, query))
+            return [
+                CatalogCandidate(
+                    sku_id=f"{self.slug}-in",
+                    product_id=f"p-{self.slug}-1",
+                    title=f"{query} InStore 1kg",
+                ),
+                CatalogCandidate(
+                    sku_id=f"{self.slug}-delay",
+                    product_id=f"p-{self.slug}-2",
+                    title=f"{query} Delayed 1kg",
+                ),
+            ][:limit]
+
+        async def quote_pickup_batch(
+            self,
+            candidates: list[CatalogCandidate],
+            session: StoreSessionConfig,
+            quantity: int = 1,
+        ) -> list[PickupQuote]:
+            return [
+                PickupQuote(
+                    store_slug=self.slug,
+                    sku_id=c.sku_id,
+                    seller_id="1",
+                    pickup_point_id=session.pickup_point_id,
+                    pickup_branch_name=session.pickup_branch_name,
+                    in_stock=True,
+                    shipping_estimate="0bd" if c.sku_id.endswith("-in") else "2bd",
+                    in_store_now=c.sku_id.endswith("-in"),
+                    price=10.0 if c.sku_id.endswith("-in") else 8.0,
+                    unit_price=10.0 if c.sku_id.endswith("-in") else 8.0,
+                    unit_type="kg",
+                    scraped_date="2026-12-12",
+                )
+                for c in candidates
+            ]
+
+    now = [1000.0]
+    monkeypatch.setattr(main_mod.time, "monotonic", lambda: now[0])
+    app.dependency_overrides[get_adapter_factory] = lambda: (
+        lambda slug, url: CountingAdapter(slug, url)
+    )
+    try:
+        with TestClient(app) as client:
+            # 1. Initial query -> 2 store calls
+            r1 = client.get(
+                "/api/search",
+                params={"q": "  Arroz  5kg ", "cep": "31270-110", "stores": "carrefour,supernosso"},
+            )
+            assert r1.status_code == 200
+            assert r1.json()["store_errors"] == []
+            assert len(calls) == 2
+            assert r1.json()["total"] == 4
+
+            # 2. Normalized query + CEP + reversed store order + in_store_only=true -> cache hit!
+            r2 = client.get(
+                "/api/search",
+                params={
+                    "q": "arroz 5kg",
+                    "cep": "31270110",
+                    "stores": "supernosso,carrefour",
+                    "in_store_only": "true",
+                },
+            )
+            assert r2.status_code == 200
+            assert len(calls) == 2
+            assert r2.json()["total"] == 2
+            assert all(item["in_store_now"] for item in r2.json()["results"])
+
+            # 3. refresh=true bypasses cache
+            r3 = client.get(
+                "/api/search",
+                params={
+                    "q": "arroz 5kg",
+                    "cep": "31270110",
+                    "stores": "carrefour,supernosso",
+                    "refresh": "true",
+                },
+            )
+            assert r3.status_code == 200
+            assert len(calls) == 4
+
+            # 4. TTL expiry past 300s
+            now[0] += 301.0
+            r4 = client.get(
+                "/api/search",
+                params={"q": "arroz 5kg", "cep": "31270110", "stores": "carrefour,supernosso"},
+            )
+            assert r4.status_code == 200
+            assert len(calls) == 6
+
+            # 5. PUT /api/stores/sessions/{slug} invalidates cache
+            put_resp = client.put(
+                "/api/stores/sessions/carrefour",
+                json={"cep": "30130000", "pickup_point_id": "pp-new"},
+            )
+            assert put_resp.status_code == 200
+            r5 = client.get(
+                "/api/search",
+                params={"q": "arroz 5kg", "cep": "31270110", "stores": "carrefour,supernosso"},
+            )
+            assert r5.status_code == 200
+            assert len(calls) == 8
+
+            # 6. LRU capacity (64 entries): fill 64 distinct keys, touch first, insert 65th -> evicts second
+            calls.clear()
+            for i in range(64):
+                resp = client.get(
+                    "/api/search",
+                    params={"q": f"item-{i}", "cep": "31270110", "stores": "carrefour"},
+                )
+                assert resp.status_code == 200
+            assert len(calls) == 64
+
+            # Touch item-0 (moves to MRU; item-1 becomes LRU)
+            assert (
+                client.get(
+                    "/api/search",
+                    params={"q": "item-0", "cep": "31270110", "stores": "carrefour"},
+                ).status_code
+                == 200
+            )
+            assert len(calls) == 64
+
+            # Insert item-64 -> evicts item-1
+            assert (
+                client.get(
+                    "/api/search",
+                    params={"q": "item-64", "cep": "31270110", "stores": "carrefour"},
+                ).status_code
+                == 200
+            )
+            assert len(calls) == 65
+            assert len(app.state.search_cache) == 64
+
+            # item-0 is still cached, item-1 was evicted
+            assert (
+                client.get(
+                    "/api/search",
+                    params={"q": "item-0", "cep": "31270110", "stores": "carrefour"},
+                ).status_code
+                == 200
+            )
+            assert len(calls) == 65
+            assert (
+                client.get(
+                    "/api/search",
+                    params={"q": "item-1", "cep": "31270110", "stores": "carrefour"},
+                ).status_code
+                == 200
+            )
+            assert len(calls) == 66
+    finally:
+        app.dependency_overrides.clear()

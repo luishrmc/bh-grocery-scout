@@ -6,6 +6,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from backend.scrapers.base import build_maps_url
+
 
 class StoreSummary(BaseModel):
     """Configured grocery store metadata."""
@@ -106,6 +108,11 @@ class StoreSessionUpdate(BaseModel):
     cep: str = Field(..., min_length=8, max_length=16)
     pickup_point_id: str | None = None
     pickup_branch_name: str | None = None
+    branch_address: str | None = None
+    branch_neighborhood: str | None = None
+    latitude: float | None = Field(default=None, ge=-90.0, le=90.0)
+    longitude: float | None = Field(default=None, ge=-180.0, le=180.0)
+    maps_url: str | None = None
     seller_id: str = Field(default="1", min_length=1)
     sales_channel: str = Field(default="1", min_length=1)
     region_id: str | None = None
@@ -126,6 +133,11 @@ class StoreSessionResponse(BaseModel):
     cep: str
     pickup_point_id: str | None = None
     pickup_branch_name: str | None = None
+    branch_address: str | None = None
+    branch_neighborhood: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    maps_url: str | None = None
     seller_id: str
     sales_channel: str
     region_id: str | None = None
@@ -233,6 +245,11 @@ class CompareStoreOffer(BaseModel):
     title: str
     public_url: str | None = None
     pickup_branch_name: str | None = None
+    branch_address: str | None = None
+    branch_neighborhood: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    maps_url: str | None = None
     latest_scraped_date: str | None = None
     in_stock: bool = False
     shipping_estimate: str | None = None
@@ -341,6 +358,11 @@ class CartLineAssignment(BaseModel):
     store_slug: str
     store_name: str
     pickup_branch_name: str | None = None
+    branch_address: str | None = None
+    branch_neighborhood: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    maps_url: str | None = None
     sku_id: str
     title: str
     quantity: int
@@ -368,6 +390,11 @@ class CartSingleStoreOption(BaseModel):
     store_slug: str
     store_name: str
     pickup_branch_name: str | None = None
+    branch_address: str | None = None
+    branch_neighborhood: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    maps_url: str | None = None
     total_price: float
     available_count: int
     missing_count: int
@@ -382,6 +409,11 @@ class CartSplitStoreGroup(BaseModel):
     store_slug: str
     store_name: str
     pickup_branch_name: str | None = None
+    branch_address: str | None = None
+    branch_neighborhood: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    maps_url: str | None = None
     store_subtotal: float
     items: list[CartLineAssignment] = Field(default_factory=list)
 
@@ -438,6 +470,12 @@ def _build_cart_assignment(
         store_slug=str(offer["store_slug"]),
         store_name=str(offer["store_name"]),
         pickup_branch_name=offer.get("pickup_branch_name"),
+        branch_address=offer.get("branch_address"),
+        branch_neighborhood=offer.get("branch_neighborhood"),
+        latitude=offer.get("latitude"),
+        longitude=offer.get("longitude"),
+        maps_url=offer.get("maps_url")
+        or build_maps_url(offer.get("latitude"), offer.get("longitude")),
         sku_id=str(offer["sku_id"]),
         title=str(offer["title"]),
         quantity=quantity,
@@ -474,6 +512,11 @@ def simulate_split_cart(
         slug = str(store["slug"])
         store_name = str(store["name"])
         branch_name: str | None = None
+        branch_address: str | None = None
+        branch_neighborhood: str | None = None
+        latitude: float | None = None
+        longitude: float | None = None
+        maps_url: str | None = None
         assigned_items: list[CartLineAssignment] = []
         missing_items: list[CartMissingItem] = []
 
@@ -495,6 +538,16 @@ def simulate_split_cart(
             for o in store_offers:
                 if branch_name is None and o.get("pickup_branch_name"):
                     branch_name = o.get("pickup_branch_name")
+                if branch_address is None and o.get("branch_address"):
+                    branch_address = o.get("branch_address")
+                if branch_neighborhood is None and o.get("branch_neighborhood"):
+                    branch_neighborhood = o.get("branch_neighborhood")
+                if latitude is None and o.get("latitude") is not None:
+                    latitude = o.get("latitude")
+                if longitude is None and o.get("longitude") is not None:
+                    longitude = o.get("longitude")
+                if maps_url is None and o.get("maps_url"):
+                    maps_url = o.get("maps_url")
 
             in_stock_offers = [
                 o for o in store_offers if o.get("in_stock") and o.get("price") is not None
@@ -548,6 +601,11 @@ def simulate_split_cart(
                 store_slug=slug,
                 store_name=store_name,
                 pickup_branch_name=branch_name,
+                branch_address=branch_address,
+                branch_neighborhood=branch_neighborhood,
+                latitude=latitude,
+                longitude=longitude,
+                maps_url=maps_url or build_maps_url(latitude, longitude),
                 total_price=total_price,
                 available_count=len(assigned_items),
                 missing_count=len(missing_items),
@@ -644,6 +702,11 @@ def simulate_split_cart(
                 store_slug=slug,
                 store_name=first.store_name,
                 pickup_branch_name=first.pickup_branch_name,
+                branch_address=first.branch_address,
+                branch_neighborhood=first.branch_neighborhood,
+                latitude=first.latitude,
+                longitude=first.longitude,
+                maps_url=first.maps_url,
                 store_subtotal=round(sum(i.line_subtotal for i in group_items), 2),
                 items=group_items,
             )

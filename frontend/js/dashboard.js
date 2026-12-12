@@ -98,19 +98,46 @@ function renderSearchSubtitle() {
     subtitle.textContent = `Query ${names} pickup-in-point inventory and pin SKUs to your watchlist.`;
 }
 
-function renderSessionBadges() {
+export function renderSessionBadges() {
     const container = document.getElementById("session-badges");
     if (!container) return;
-    const { stores, sessions } = getState();
+    const { stores, sessions, cep } = getState();
     const sessionBySlug = new Map(sessions.map((s) => [s.store_slug, s]));
 
     container.innerHTML = stores
         .map((store) => {
             const sess = sessionBySlug.get(store.slug);
-            const branch = sess && sess.pickup_branch_name ? sess.pickup_branch_name : `CEP ${sess ? sess.cep : getState().cep}`;
-            return `<span class="inline-flex max-w-[210px] items-center gap-1 rounded-md border border-slate-700 bg-slate-900/70 px-2.5 py-1 text-slate-300" title="${escapeHtml(`${store.name}: ${branch}`)}"><strong class="shrink-0 text-slate-100">${escapeHtml(store.name)}:</strong> <span class="truncate">${escapeHtml(branch)}</span></span>`;
+            const branchName = sess?.pickup_branch_name || "";
+            const neighborhood = sess?.branch_neighborhood || "";
+            const fallbackCep = sess?.cep || cep || "31270110";
+            const label = branchName
+                ? neighborhood
+                    ? `${branchName} · ${neighborhood}`
+                    : branchName
+                : neighborhood || `CEP ${fallbackCep}`;
+            const titleText = [`${store.name}: ${label}`, sess?.branch_address].filter(Boolean).join(" — ");
+            const mapsHref = safeHttpUrl(sess?.maps_url);
+            const mapsHtml = mapsHref
+                ? `<a href="${escapeHtml(mapsHref)}" target="_blank" rel="noopener noreferrer" class="inline-flex shrink-0 items-center gap-0.5 text-sky-400 hover:text-sky-300 hover:underline" title="${escapeHtml(sess?.branch_address || "Open branch in Google Maps")}" aria-label="Open ${escapeHtml(store.name)} pickup branch in Google Maps"><i data-lucide="map-pin" class="h-3 w-3"></i><span>Maps</span></a>`
+                : "";
+            return `<span class="inline-flex max-w-[300px] min-w-0 items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900/70 px-2.5 py-1 text-slate-300" title="${escapeHtml(titleText)}"><strong class="shrink-0 text-slate-100">${escapeHtml(store.name)}:</strong> <span class="min-w-0 truncate">${escapeHtml(label)}</span>${mapsHtml}</span>`;
         })
         .join("");
+    refreshIcons();
+}
+
+async function refreshSessions() {
+    try {
+        const sessions = await getSessions();
+        if (Array.isArray(sessions)) {
+            setState((s) => {
+                s.sessions = sessions;
+            });
+            renderSessionBadges();
+        }
+    } catch {
+        // Non-fatal: keep existing session badges
+    }
 }
 
 function pickBestOffer(current, candidate) {
@@ -339,6 +366,7 @@ function bindDashboardEvents() {
                         errors > 0 ? "warn" : "ok"
                     );
                 }
+                await refreshSessions();
                 await refreshCompare();
             } catch (err) {
                 showToast(`Scrape failed: ${err.message}`, "error");
@@ -398,6 +426,9 @@ async function bootstrap() {
         onPinned: async () => {
             await refreshCompare();
         },
+        onSearched: async () => {
+            await refreshSessions();
+        },
         showToast,
     });
     initCharts();
@@ -425,6 +456,6 @@ async function bootstrap() {
     refreshIcons();
 }
 
-if (typeof document !== "undefined") {
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
     document.addEventListener("DOMContentLoaded", bootstrap);
 }

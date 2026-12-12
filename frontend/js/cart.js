@@ -3,7 +3,7 @@
  */
 
 import { simulateCart } from "./api.js";
-import { escapeHtml, formatBrl, getState, refreshIcons, setState } from "./state.js";
+import { escapeHtml, formatBrl, getState, refreshIcons, safeHttpUrl, setState } from "./state.js";
 
 const MISSING_REASON_LABELS = {
     not_linked: "Not linked at store",
@@ -260,9 +260,9 @@ export function renderCart() {
                     </span>
                 </div>
                 <div class="flex items-baseline justify-between gap-2">
-                    <div class="min-w-0">
+                    <div class="min-w-0 flex-1">
                         <div class="truncate text-sm font-semibold text-slate-100">${escapeHtml(bestSingle.store_name)}</div>
-                        ${bestSingle.pickup_branch_name ? `<div class="truncate text-[11px] text-slate-400">${escapeHtml(bestSingle.pickup_branch_name)}</div>` : ""}
+                        ${renderBranchLocationMeta(bestSingle)}
                     </div>
                     <div class="tabular-nums shrink-0 text-lg font-bold text-slate-50">${formatBrl(bestSingle.total_price)}</div>
                 </div>
@@ -280,7 +280,7 @@ export function renderCart() {
                     <span class="min-w-0 truncate font-semibold text-emerald-300">${escapeHtml(group.store_name)}</span>
                     <span class="tabular-nums shrink-0 font-bold text-slate-100">${formatBrl(group.store_subtotal)}</span>
                 </div>
-                ${group.pickup_branch_name ? `<div class="truncate text-[11px] text-slate-400">${escapeHtml(group.pickup_branch_name)}</div>` : ""}
+                ${renderBranchLocationMeta(group)}
                 <ul class="space-y-1 text-[11px] text-slate-300">
                     ${(group.items || [])
                         .map((line) => {
@@ -333,6 +333,27 @@ export function renderCart() {
     `;
 
     refreshIcons();
+}
+
+function renderBranchLocationMeta(branch) {
+    if (!branch) return "";
+    const branchName = branch.pickup_branch_name || "";
+    const neighborhood = branch.branch_neighborhood || "";
+    const address = branch.branch_address || "";
+    const mapsHref = safeHttpUrl(branch.maps_url);
+    const locationText = [branchName, neighborhood].filter(Boolean).join(" · ");
+    if (!locationText && !mapsHref) {
+        return "";
+    }
+    const mapsHtml = mapsHref
+        ? `<a href="${escapeHtml(mapsHref)}" target="_blank" rel="noopener noreferrer" class="inline-flex shrink-0 items-center gap-1 text-sky-400 hover:text-sky-300 hover:underline" title="${escapeHtml(address || "Open branch in Google Maps")}"><i data-lucide="map-pin" class="h-3 w-3"></i><span>Maps</span></a>`
+        : "";
+    return `
+        <div class="min-w-0 flex items-center justify-between gap-2 text-[11px] text-slate-400">
+            <span class="min-w-0 truncate" title="${escapeHtml(address || locationText)}">${escapeHtml(locationText || "Pickup branch")}</span>
+            ${mapsHtml}
+        </div>
+    `;
 }
 
 function renderMissingList(items, heading = "Missing items") {

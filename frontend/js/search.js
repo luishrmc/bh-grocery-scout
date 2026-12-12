@@ -16,10 +16,21 @@ import {
 } from "./state.js";
 
 let onPinnedCallback = async () => {};
+let onSearchedCallback = async () => {};
 let showToastCallback = () => {};
+let activeSearchController = null;
+let activeSearchSeq = 0;
 
-export function initSearch({ onPinned, showToast }) {
+export function abortActiveSearch() {
+    if (activeSearchController) {
+        activeSearchController.abort();
+        activeSearchController = null;
+    }
+}
+
+export function initSearch({ onPinned, onSearched, showToast } = {}) {
     onPinnedCallback = onPinned || (async () => {});
+    onSearchedCallback = onSearched || (async () => {});
     showToastCallback = showToast || (() => {});
 
     const form = document.getElementById("search-form");
@@ -42,6 +53,7 @@ export function initSearch({ onPinned, showToast }) {
 
     if (inStoreToggle) {
         inStoreToggle.addEventListener("change", async () => {
+            abortActiveSearch();
             setState((s) => {
                 s.search.inStoreOnly = Boolean(inStoreToggle.checked);
             });
@@ -53,17 +65,23 @@ export function initSearch({ onPinned, showToast }) {
     }
 
     if (pillsEl) {
-        pillsEl.addEventListener("click", (event) => {
+        pillsEl.addEventListener("click", async (event) => {
             const resetBtn = event.target.closest("button[data-store-reset]");
             if (resetBtn) {
+                abortActiveSearch();
                 setState((s) => {
                     s.search.selectedStores = [];
                 });
                 renderStorePills();
+                const q = getState().search.query;
+                if (q) {
+                    await runSearch(q);
+                }
                 return;
             }
             const btn = event.target.closest("button[data-store-slug]");
             if (!btn) return;
+            abortActiveSearch();
             const slug = btn.dataset.storeSlug;
             setState((s) => {
                 const current = new Set(s.search.selectedStores);
@@ -75,6 +93,10 @@ export function initSearch({ onPinned, showToast }) {
                 s.search.selectedStores = Array.from(current);
             });
             renderStorePills();
+            const q = getState().search.query;
+            if (q) {
+                await runSearch(q);
+            }
         });
     }
 
@@ -154,45 +176,73 @@ export function renderStorePills() {
 }
 
 export async function runSearch(query) {
+    abortActiveSearch();
+    const controller = new AbortController();
+    activeSearchController = controller;
+    const requestSeq = ++activeSearchSeq;
+
     const cepInput = document.getElementById("cep-input");
-    const submitBtn = document.getElementById("search-submit-btn");
     const cep = normalizeCep(cepInput ? cepInput.value : getState().cep) || "31270110";
 
     setState((s) => {
         s.cep = cep;
+        s.search.cep = cep;
         s.search.query = query;
         s.search.loading = true;
         s.search.error = null;
     });
 
-    if (submitBtn) submitBtn.disabled = true;
     renderSearchResults();
 
     try {
-        const data = await searchProducts({
-            q: query,
-            cep,
-            stores: getState().search.selectedStores,
-            limit: 12,
-            inStoreOnly: getState().search.inStoreOnly,
-        });
+        const data = await searchProducts(
+            {
+                q: query,
+                cep,
+                stores: getState().search.selectedStores,
+                limit: 12,
+                inStoreOnly: getState().search.inStoreOnly,
+            },
+            { signal: controller.signal }
+        );
+        if (controller.signal.aborted || requestSeq !== activeSearchSeq) {
+            return;
+        }
         setState((s) => {
             s.search.loading = false;
+            s.search.cep = data.cep || cep;
             s.search.results = data.results || [];
             s.search.storeErrors = data.store_errors || [];
             s.search.total = data.total ?? (data.results ? data.results.length : 0);
         });
+        await onSearchedCallback(data);
     } catch (err) {
-        setState((s) => {
-            s.search.loading = false;
-            s.search.error = err.message;
-            s.search.results = [];
-            s.search.storeErrors = [];
-            s.search.total = 0;
-        });
+        const isAbort = err?.name === "AbortError" || controller.signal.aborted;
+        if (isAbort) {
+            if (requestSeq === activeSearchSeq) {
+                setState((s) => {
+                    s.search.loading = false;
+                    s.search.error = null;
+                });
+            }
+            return;
+        }
+        if (requestSeq === activeSearchSeq) {
+            setState((s) => {
+                s.search.loading = false;
+                s.search.error = err.message;
+                s.search.results = [];
+                s.search.storeErrors = [];
+                s.search.total = 0;
+            });
+        }
     } finally {
-        if (submitBtn) submitBtn.disabled = false;
-        renderSearchResults();
+        if (activeSearchController === controller) {
+            activeSearchController = null;
+        }
+        if (requestSeq === activeSearchSeq) {
+            renderSearchResults();
+        }
     }
 }
 
@@ -202,7 +252,8 @@ export function renderSearchResults() {
     const errorsEl = document.getElementById("search-errors");
     if (!resultsEl || !metaEl || !errorsEl) return;
 
-    const { search, compare } = getState();
+    const { cep, search, compare } = getState();
+    const activeCep = search.cep || cep || "31270110";
 
     if (search.storeErrors.length > 0) {
         errorsEl.classList.remove("hidden");
@@ -219,7 +270,7 @@ export function renderSearchResults() {
 
     if (search.loading) {
         metaEl.classList.remove("hidden");
-        metaEl.textContent = `Searching Click & Collect inventory for "${search.query}" (CEP ${search.cep})...`;
+        metaEl.textContent = `Searching Click & Collect inventory for "${search.query}" (CEP ${activeCep})...`;
         resultsEl.innerHTML = "";
         return;
     }
@@ -238,7 +289,7 @@ export function renderSearchResults() {
     }
 
     metaEl.classList.remove("hidden");
-    metaEl.textContent = `${search.total} result(s) for "${search.query}" · CEP ${search.cep}${search.inStoreOnly ? " · In-Store Only" : ""}`;
+    metaEl.textContent = `${search.total} result(s) for "${search.query}" · CEP ${activeCep}${search.inStoreOnly ? " · In-Store Only" : ""}`;
 
     if (search.results.length === 0) {
         resultsEl.innerHTML =

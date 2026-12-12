@@ -462,3 +462,226 @@ def test_run_watchlist_scrape_persists_wholesale_tiers(isolated_db_path: Path) -
     assert by_slug["apoio"]["wholesale_price"] == 22.90
     assert by_slug["apoio"]["wholesale_min_qty"] == 3
 
+
+def test_run_watchlist_scrape_and_cli_seed_persist_branch_location(
+    isolated_db_path: Path,
+) -> None:
+    """run_watchlist_scrape and cli._seed_watchlist persist all 5 branch location fields."""
+    from backend.cli import _seed_watchlist
+    from backend.database import list_store_sessions
+    from backend.scheduler import run_watchlist_scrape
+
+    class LocationFakeAdapter:
+        def __init__(self, slug: str, base_url: str) -> None:
+            self.slug = slug
+            self.base_url = base_url
+
+        async def resolve_pickup_session(
+            self, cep: str, pickup_point_id: str | None = None
+        ) -> StoreSessionConfig:
+            return StoreSessionConfig(
+                store_slug=self.slug,
+                base_url=self.base_url,
+                cep=cep,
+                pickup_point_id=f"{self.slug}-pp",
+                pickup_branch_name=f"{self.slug.title()} Pampulha",
+                branch_address="Av. Carlos Luz, 4000",
+                branch_neighborhood="Pampulha",
+                latitude=-19.8654,
+                longitude=-43.9632,
+                maps_url="https://www.google.com/maps/search/?api=1&query=-19.8654,-43.9632",
+            )
+
+        async def search_catalog(
+            self, query: str, session: StoreSessionConfig, limit: int = 10
+        ) -> list[CatalogCandidate]:
+            return [
+                CatalogCandidate(
+                    sku_id=f"{self.slug}-sku",
+                    product_id=f"{self.slug}-prod",
+                    title="Arroz 5kg",
+                )
+            ]
+
+        async def quote_pickup(
+            self, candidate: CatalogCandidate, session: StoreSessionConfig, quantity: int = 1
+        ) -> PickupQuote:
+            return PickupQuote(
+                store_slug=self.slug,
+                sku_id=candidate.sku_id,
+                seller_id="1",
+                pickup_point_id=session.pickup_point_id,
+                pickup_branch_name=session.pickup_branch_name,
+                in_stock=True,
+                price=20.0,
+                unit_price=4.0,
+                unit_type="kg",
+                scraped_date="2026-12-12",
+            )
+
+    asyncio.run(
+        _seed_watchlist(
+            query="arroz 5kg",
+            cep="31270110",
+            store_slugs=["carrefour"],
+            adapter_factory=lambda slug, url: LocationFakeAdapter(slug, url),
+        )
+    )
+    with get_db(isolated_db_path) as conn:
+        sessions = {s["store_slug"]: s for s in list_store_sessions(conn)}
+    assert sessions["carrefour"]["branch_address"] == "Av. Carlos Luz, 4000"
+    assert sessions["carrefour"]["branch_neighborhood"] == "Pampulha"
+    assert sessions["carrefour"]["latitude"] == -19.8654
+    assert sessions["carrefour"]["longitude"] == -43.9632
+    assert (
+        sessions["carrefour"]["maps_url"]
+        == "https://www.google.com/maps/search/?api=1&query=-19.8654,-43.9632"
+    )
+
+    # Also verify run_watchlist_scrape persists location for newly resolved sessions
+    with get_db(isolated_db_path) as conn:
+        prod = create_product(conn, name="Feijao 1kg", target_query="feijao 1kg", unit_type="kg")
+        link_sku(
+            conn,
+            product_id=int(prod["id"]),
+            store_slug="supernosso",
+            sku_id="sn-feijao",
+            title="Feijao 1kg",
+        )
+
+    asyncio.run(
+        run_watchlist_scrape(
+            adapter_factory=lambda slug, url: LocationFakeAdapter(slug, url)
+        )
+    )
+    with get_db(isolated_db_path) as conn:
+        sessions = {s["store_slug"]: s for s in list_store_sessions(conn)}
+    assert sessions["supernosso"]["branch_neighborhood"] == "Pampulha"
+    assert (
+        sessions["supernosso"]["maps_url"]
+        == "https://www.google.com/maps/search/?api=1&query=-19.8654,-43.9632"
+    )
+
+
+def test_run_watchlist_scrape_batches_per_store_concurrently_without_db_lock(
+    isolated_db_path: Path,
+) -> None:
+    from backend.scheduler import run_watchlist_scrape
+
+    init_db(isolated_db_path)
+    with get_db(isolated_db_path) as conn:
+        upsert_store_session(
+            conn, store_slug="carrefour", cep="31270110", pickup_point_id="1_100", sales_channel="2"
+        )
+        upsert_store_session(
+            conn, store_slug="supernosso", cep="31270110", pickup_point_id="sn-1", sales_channel="1"
+        )
+        p1 = create_product(conn, name="Arroz 5kg", target_query="arroz 5kg", unit_type="kg")
+        p2 = create_product(conn, name="Feijao 1kg", target_query="feijao 1kg", unit_type="kg")
+        p3 = create_product(conn, name="Cafe 500g", target_query="cafe 500g", unit_type="kg")
+        link_sku(conn, product_id=int(p1["id"]), store_slug="carrefour", sku_id="crf-1", title="Arroz 5kg")
+        link_sku(conn, product_id=int(p2["id"]), store_slug="carrefour", sku_id="crf-2", title="Feijao 1kg")
+        link_sku(conn, product_id=int(p3["id"]), store_slug="carrefour", sku_id="crf-3", title="Cafe 500g")
+        link_sku(conn, product_id=int(p1["id"]), store_slug="supernosso", sku_id="sn-1", title="Arroz 5kg")
+        link_sku(conn, product_id=int(p2["id"]), store_slug="supernosso", sku_id="sn-2", title="Feijao 1kg")
+
+    batch_calls: dict[str, list[str]] = {}
+    single_calls: list[str] = []
+    concurrency = {"current": 0, "max": 0}
+
+    class BatchFakeAdapter(FakeStoreAdapter):
+        async def quote_pickup(
+            self, candidate: CatalogCandidate, session: StoreSessionConfig, quantity: int = 1
+        ) -> PickupQuote:
+            single_calls.append(candidate.sku_id)
+            return await super().quote_pickup(candidate, session, quantity=quantity)
+
+        async def quote_pickup_batch(
+            self,
+            candidates: list[CatalogCandidate],
+            session: StoreSessionConfig,
+            quantity: int = 1,
+        ) -> list[PickupQuote]:
+            concurrency["current"] += 1
+            concurrency["max"] = max(concurrency["max"], concurrency["current"])
+            try:
+                self._assert_no_sqlite_write_lock()
+                await asyncio.sleep(0.03)
+                batch_calls[self.store_slug] = [c.sku_id for c in candidates]
+                return [
+                    PickupQuote(
+                        store_slug=self.store_slug,
+                        sku_id=c.sku_id,
+                        seller_id=c.seller_id,
+                        pickup_point_id=session.pickup_point_id,
+                        in_stock=True,
+                        shipping_estimate="0bd",
+                        in_store_now=True,
+                        price=21.0,
+                        unit_price=4.2,
+                        unit_type="kg",
+                        scraped_date=local_today(),
+                    )
+                    for c in candidates
+                ]
+            finally:
+                concurrency["current"] -= 1
+
+    summary = asyncio.run(
+        run_watchlist_scrape(
+            adapter_factory=lambda slug, url: BatchFakeAdapter(
+                slug, url, db_path=isolated_db_path
+            )
+        )
+    )
+    assert summary == {
+        "status": "ok",
+        "scraped": 5,
+        "in_stock": 5,
+        "errors": 0,
+        "skipped_locked": False,
+    }
+    assert batch_calls == {
+        "carrefour": ["crf-1", "crf-2", "crf-3"],
+        "supernosso": ["sn-1", "sn-2"],
+    }
+    assert single_calls == []
+    assert concurrency["max"] == 2
+
+
+def test_run_watchlist_scrape_batch_error_falls_back_per_sku(
+    isolated_db_path: Path,
+) -> None:
+    from backend.scheduler import run_watchlist_scrape
+
+    init_db(isolated_db_path)
+    with get_db(isolated_db_path) as conn:
+        upsert_store_session(
+            conn, store_slug="carrefour", cep="31270110", pickup_point_id="1_100", sales_channel="2"
+        )
+        p1 = create_product(conn, name="Arroz 5kg", target_query="arroz 5kg", unit_type="kg")
+        p2 = create_product(conn, name="Feijao 1kg", target_query="feijao 1kg", unit_type="kg")
+        link_sku(conn, product_id=int(p1["id"]), store_slug="carrefour", sku_id="crf-ok", title="Arroz 5kg")
+        link_sku(conn, product_id=int(p2["id"]), store_slug="carrefour", sku_id="crf-bad", title="Feijao 1kg")
+
+    class FailingBatchAdapter(FakeStoreAdapter):
+        async def quote_pickup_batch(
+            self,
+            candidates: list[CatalogCandidate],
+            session: StoreSessionConfig,
+            quantity: int = 1,
+        ) -> list[PickupQuote]:
+            raise StoreAdapterError("batch 500")
+
+    summary = asyncio.run(
+        run_watchlist_scrape(
+            adapter_factory=lambda slug, url: FailingBatchAdapter(
+                slug, url, db_path=isolated_db_path, fail_skus={"crf-bad"}
+            )
+        )
+    )
+    assert summary["status"] == "ok"
+    assert summary["scraped"] == 1
+    assert summary["in_stock"] == 1
+    assert summary["errors"] == 1
+

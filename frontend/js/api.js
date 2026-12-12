@@ -13,8 +13,10 @@ export class ApiError extends Error {
 
 /**
  * Execute a relative /api/... request and parse JSON (or null on 204).
+ * Supports `options.signal` (AbortSignal) forwarded to `fetch`, allowing
+ * AbortError to propagate cleanly without wrapping in ApiError.
  * @param {string} path
- * @param {RequestInit} [options]
+ * @param {RequestInit & { signal?: AbortSignal }} [options]
  * @returns {Promise<any>}
  */
 export async function apiFetch(path, options = {}) {
@@ -66,7 +68,10 @@ export async function updateSession(storeSlug, payload) {
     });
 }
 
-export async function searchProducts({ q, cep = "31270110", stores = [], limit = 10, inStoreOnly = false }) {
+export async function searchProducts(
+    { q, cep = "31270110", stores = [], limit = 10, inStoreOnly = false, refresh = false },
+    { signal } = {}
+) {
     const params = new URLSearchParams();
     params.set("q", q);
     if (cep) params.set("cep", cep);
@@ -75,7 +80,10 @@ export async function searchProducts({ q, cep = "31270110", stores = [], limit =
     }
     params.set("limit", String(limit));
     params.set("in_store_only", inStoreOnly ? "true" : "false");
-    return apiFetch(`/api/search?${params.toString()}`);
+    if (refresh) {
+        params.set("refresh", "true");
+    }
+    return apiFetch(`/api/search?${params.toString()}`, signal ? { signal } : {});
 }
 
 export async function pinWatchlistSku(payload) {

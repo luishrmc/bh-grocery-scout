@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Response, status
+import httpx
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.staticfiles import StaticFiles
 
 import backend.scheduler as sched_mod
@@ -46,24 +50,83 @@ from backend.models import (
     simulate_split_cart,
 )
 from backend.scheduler import AdapterFactory, run_watchlist_scrape, start_scheduler, stop_scheduler
-from backend.scrapers.base import StoreAdapterError, StoreSessionConfig
-from backend.scrapers.vtex import _DEFAULT_SALES_CHANNEL
+from backend.scrapers.base import (
+    StoreAdapterError,
+    StoreSessionConfig,
+    build_maps_url,
+    invoke_quote_pickup_batch,
+)
+from backend.scrapers.vtex import (
+    _DEFAULT_HEADERS,
+    _DEFAULT_SALES_CHANNEL,
+    _DEFAULT_TIMEOUT,
+    HTTP_POOL_LIMITS,
+    VtexAdapter,
+    _StatelessCookieJar,
+)
+
+_BASE_SCHEDULER_ADAPTER_FACTORY = sched_mod._default_adapter_factory
+
+SEARCH_CACHE_TTL_SECONDS: float = 300.0
+SEARCH_CACHE_MAX_ENTRIES: int = 64
+_SearchCacheKey = tuple[str, str, tuple[str, ...]]
 
 
-def get_adapter_factory() -> AdapterFactory:
+@dataclass(slots=True)
+class _SearchCacheEntry:
+    created_at: float
+    limit: int
+    results: list[SearchResultItem]
+    store_errors: list[SearchStoreError]
+
+
+def _sort_search_results(items: list[SearchResultItem]) -> list[SearchResultItem]:
+    items.sort(
+        key=lambda r: (
+            not r.in_stock,
+            not r.in_store_now,
+            r.unit_price is None,
+            r.unit_price if r.unit_price is not None else 0.0,
+            r.price is None,
+            r.price if r.price is not None else 0.0,
+        )
+    )
+    return items
+
+
+def get_adapter_factory(request: Request) -> AdapterFactory:
     """FastAPI dependency returning the active store adapter factory."""
-    return sched_mod._default_adapter_factory
+    if sched_mod._default_adapter_factory is not _BASE_SCHEDULER_ADAPTER_FACTORY:
+        return sched_mod._default_adapter_factory
+    http_client = getattr(request.app.state, "http_client", None)
+    return lambda store_slug, base_url: VtexAdapter(
+        store_slug=store_slug, base_url=base_url, client=http_client
+    )
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    """Initialize SQLite schema, default stores, and 2x/day APScheduler on startup."""
+async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
+    """Initialize SQLite schema, shared HTTP pool, search cache, and APScheduler."""
     init_db()
+    http_client = httpx.AsyncClient(
+        timeout=_DEFAULT_TIMEOUT,
+        headers=_DEFAULT_HEADERS,
+        follow_redirects=True,
+        limits=HTTP_POOL_LIMITS,
+        cookies=_StatelessCookieJar(),
+    )
+    app_instance.state.http_client = http_client
+    app_instance.state.search_cache = OrderedDict()
     start_scheduler()
     try:
         yield
     finally:
         stop_scheduler()
+        search_cache = getattr(app_instance.state, "search_cache", None)
+        if isinstance(search_cache, OrderedDict):
+            search_cache.clear()
+        app_instance.state.http_client = None
+        await http_client.aclose()
 
 
 app = FastAPI(
@@ -144,7 +207,9 @@ def get_store_sessions() -> list[StoreSessionResponse]:
 
 
 @app.put("/api/stores/sessions/{store_slug}", response_model=StoreSessionResponse)
-def put_store_session(store_slug: str, payload: StoreSessionUpdate) -> StoreSessionResponse:
+def put_store_session(
+    store_slug: str, payload: StoreSessionUpdate, request: Request
+) -> StoreSessionResponse:
     """Create or update the Click & Collect session configuration for a store."""
     slug = store_slug.strip()
     normalized_cep = re.sub(r"\D", "", payload.cep)
@@ -196,6 +261,28 @@ def put_store_session(store_slug: str, payload: StoreSessionUpdate) -> StoreSess
         else:
             region_id = existing.get("region_id") if existing is not None else None
 
+        def _resolve_field(field_name: str, default: object = None) -> object:
+            if field_name in fields:
+                return getattr(payload, field_name)
+            if cep_changed or pickup_reset:
+                return None
+            return existing.get(field_name) if existing is not None else default
+
+        branch_address = _resolve_field("branch_address")
+        branch_neighborhood = _resolve_field("branch_neighborhood")
+        latitude = _resolve_field("latitude")
+        longitude = _resolve_field("longitude")
+        if "maps_url" in fields:
+            maps_url = payload.maps_url
+        elif "latitude" in fields or "longitude" in fields:
+            maps_url = build_maps_url(latitude, longitude)
+        elif cep_changed or pickup_reset:
+            maps_url = None
+        else:
+            maps_url = existing.get("maps_url") if existing is not None else None
+            if maps_url is None:
+                maps_url = build_maps_url(latitude, longitude)
+
         cookies = (
             payload.cookies
             if "cookies" in fields
@@ -214,6 +301,11 @@ def put_store_session(store_slug: str, payload: StoreSessionUpdate) -> StoreSess
                 cep=normalized_cep,
                 pickup_point_id=pickup_point_id,
                 pickup_branch_name=pickup_branch_name,
+                branch_address=branch_address,
+                branch_neighborhood=branch_neighborhood,
+                latitude=latitude,
+                longitude=longitude,
+                maps_url=maps_url,
                 seller_id=seller_id,
                 sales_channel=sales_channel,
                 region_id=region_id,
@@ -222,23 +314,33 @@ def put_store_session(store_slug: str, payload: StoreSessionUpdate) -> StoreSess
             )
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    search_cache = getattr(request.app.state, "search_cache", None)
+    if isinstance(search_cache, OrderedDict):
+        search_cache.clear()
     return StoreSessionResponse.model_validate(session)
 
 
 @app.post("/api/scrape/run", response_model=ScrapeRunResponse)
-async def trigger_scrape_run(skip_if_locked: bool = False) -> ScrapeRunResponse:
+async def trigger_scrape_run(
+    skip_if_locked: bool = False,
+    adapter_factory: AdapterFactory = Depends(get_adapter_factory),
+) -> ScrapeRunResponse:
     """Trigger an on-demand watchlist Click & Collect scrape."""
-    summary = await run_watchlist_scrape(skip_if_locked=skip_if_locked)
+    summary = await run_watchlist_scrape(
+        adapter_factory=adapter_factory, skip_if_locked=skip_if_locked
+    )
     return ScrapeRunResponse.model_validate(summary)
 
 
 @app.get("/api/search", response_model=SearchResponse)
 async def search_products(
+    request: Request,
     q: str = Query(..., min_length=1),
     cep: str = Query(default="31270110"),
     stores: str | None = Query(default=None),
     limit: int = Query(default=10, ge=1, le=30),
     in_store_only: bool = Query(default=False),
+    refresh: bool = Query(default=False),
     adapter_factory: AdapterFactory = Depends(get_adapter_factory),
 ) -> SearchResponse:
     """Concurrently search stores and verify Click & Collect pickup availability."""
@@ -273,6 +375,50 @@ async def search_products(
     else:
         target_stores = all_stores
 
+    search_cache: OrderedDict[_SearchCacheKey, _SearchCacheEntry] | None = getattr(
+        request.app.state, "search_cache", None
+    )
+    if not isinstance(search_cache, OrderedDict):
+        search_cache = OrderedDict()
+        request.app.state.search_cache = search_cache
+
+    normalized_query = re.sub(r"\s+", " ", clean_q).casefold()
+    stores_tuple = tuple(sorted(str(s["slug"]) for s in target_stores))
+    cache_key: _SearchCacheKey = (normalized_cep, normalized_query, stores_tuple)
+    now = time.monotonic()
+
+    if not refresh:
+        entry = search_cache.get(cache_key)
+        if entry is not None:
+            if (now - entry.created_at) >= SEARCH_CACHE_TTL_SECONDS:
+                search_cache.pop(cache_key, None)
+            elif entry.limit >= limit:
+                search_cache.move_to_end(cache_key)
+                if limit < entry.limit:
+                    per_store_counts: dict[str, int] = {}
+                    cached_items: list[SearchResultItem] = []
+                    for item in entry.results:
+                        count = per_store_counts.get(item.store_slug, 0)
+                        if count < limit:
+                            cached_items.append(item)
+                            per_store_counts[item.store_slug] = count + 1
+                else:
+                    cached_items = list(entry.results)
+                filtered = (
+                    [r for r in cached_items if r.in_stock and r.in_store_now]
+                    if in_store_only
+                    else cached_items
+                )
+                _sort_search_results(filtered)
+                return SearchResponse(
+                    query=clean_q,
+                    cep=normalized_cep,
+                    in_store_only=in_store_only,
+                    total=len(filtered),
+                    results=filtered,
+                    store_errors=list(entry.store_errors),
+                )
+
     async def _search_store(
         store_row: dict,
     ) -> tuple[list[SearchResultItem], SearchStoreError | None, StoreSessionConfig | None]:
@@ -296,6 +442,11 @@ async def search_products(
                     pickup_point_name=saved.get("pickup_branch_name"),
                     pickup_branch_name=saved.get("pickup_branch_name"),
                     pickup_point_pinned=bool(saved.get("pickup_point_id")),
+                    branch_address=saved.get("branch_address"),
+                    branch_neighborhood=saved.get("branch_neighborhood"),
+                    latitude=saved.get("latitude"),
+                    longitude=saved.get("longitude"),
+                    maps_url=saved.get("maps_url"),
                     seller_id=str(saved.get("seller_id") or "1"),
                     sales_channel=str(saved.get("sales_channel") or "1"),
                     region_id=saved.get("region_id"),
@@ -303,15 +454,31 @@ async def search_products(
                     cookies=saved.get("cookies") or {},
                 )
 
+            pre_quote_snapshot = (
+                session.pickup_point_id,
+                session.pickup_branch_name,
+                session.branch_address,
+                session.branch_neighborhood,
+                session.latitude,
+                session.longitude,
+                session.maps_url,
+            )
+
             candidates = await adapter.search_catalog(clean_q, session, limit=limit)
-            sem = asyncio.Semaphore(5)
-
-            async def _quote_cand(cand):
-                async with sem:
-                    return cand, await adapter.quote_pickup(cand, session)
-
-            quoted_pairs = await asyncio.gather(*(_quote_cand(c) for c in candidates))
-            if not session.pickup_point_pinned and session.pickup_point_id:
+            quotes = await invoke_quote_pickup_batch(adapter, candidates, session)
+            quoted_pairs = list(zip(candidates, quotes))
+            post_quote_snapshot = (
+                session.pickup_point_id,
+                session.pickup_branch_name,
+                session.branch_address,
+                session.branch_neighborhood,
+                session.latitude,
+                session.longitude,
+                session.maps_url,
+            )
+            if (not session.pickup_point_pinned and session.pickup_point_id) or (
+                post_quote_snapshot != pre_quote_snapshot and session.pickup_point_id
+            ):
                 session_to_persist = session
 
             items: list[SearchResultItem] = []
@@ -369,6 +536,11 @@ async def search_products(
                     cep=sess.cep,
                     pickup_point_id=sess.pickup_point_id,
                     pickup_branch_name=sess.pickup_branch_name or sess.pickup_point_name,
+                    branch_address=sess.branch_address,
+                    branch_neighborhood=sess.branch_neighborhood,
+                    latitude=sess.latitude,
+                    longitude=sess.longitude,
+                    maps_url=sess.maps_url,
                     seller_id=sess.seller_id,
                     sales_channel=sess.sales_channel,
                     region_id=sess.region_id,
@@ -376,26 +548,42 @@ async def search_products(
                     user_agent=sess.user_agent,
                 )
 
-    if in_store_only:
-        all_results = [r for r in all_results if r.in_stock and r.in_store_now]
+    _sort_search_results(all_results)
 
-    all_results.sort(
-        key=lambda r: (
-            not r.in_stock,
-            not r.in_store_now,
-            r.unit_price is None,
-            r.unit_price if r.unit_price is not None else 0.0,
-            r.price is None,
-            r.price if r.price is not None else 0.0,
+    if all_results or not store_errors:
+        now_store = time.monotonic()
+        expired_keys = [
+            k
+            for k, v in search_cache.items()
+            if (now_store - v.created_at) >= SEARCH_CACHE_TTL_SECONDS
+        ]
+        for k in expired_keys:
+            search_cache.pop(k, None)
+        if cache_key in search_cache:
+            search_cache.pop(cache_key, None)
+        while len(search_cache) >= SEARCH_CACHE_MAX_ENTRIES:
+            search_cache.popitem(last=False)
+        search_cache[cache_key] = _SearchCacheEntry(
+            created_at=now_store,
+            limit=limit,
+            results=list(all_results),
+            store_errors=list(store_errors),
         )
+        search_cache.move_to_end(cache_key)
+
+    filtered_results = (
+        [r for r in all_results if r.in_stock and r.in_store_now]
+        if in_store_only
+        else all_results
     )
+    _sort_search_results(filtered_results)
 
     return SearchResponse(
         query=clean_q,
         cep=normalized_cep,
         in_store_only=in_store_only,
-        total=len(all_results),
-        results=all_results,
+        total=len(filtered_results),
+        results=filtered_results,
         store_errors=store_errors,
     )
 

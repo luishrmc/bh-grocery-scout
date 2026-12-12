@@ -1,31 +1,31 @@
 {
-  "iteration_id": "iter-2026-12-12-08",
-  "base_commit": "320db969f91bdcecda26259850267299501e7d7e",
-  "goal": "Add .vscode/ config from habit-tracking, pull S2-1 (Atacadao + Apoio Mineiro + wholesale tiers) ahead of Docker (S1D-1), and verify dynamic multi-store frontend on 127.0.0.1:8001",
+  "iteration_id": "iter-2026-12-12-10",
+  "base_commit": "e85cdb8fa75b3d777cd30e1631f782b6c81d9fa4",
+  "goal": "S1C-4: Batch VTEX orderForms/simulation (quote_pickup_batch), lifespan httpx.AsyncClient pool, 5-min search TTL cache + AbortController, and concurrent store-batched watchlist scraping",
   "status": "completed",
   "checkpoints": {
     "planner-architect-agent": {
-      "iteration_id": "iter-2026-12-12-08",
+      "iteration_id": "iter-2026-12-12-10",
       "status": "completed",
-      "summary": "Reordered milestones.md (S2-1 before S1D-1), updated STATUS.md, and wrote iter-2026-12-12-08 contract in utils/plan/current-iteration.md."
+      "summary": "Added S1C-4 to milestones.md and wrote iter-2026-12-12-10 contract in utils/plan/current-iteration.md covering quote_pickup_batch, shared httpx pool, search TTL cache + AbortController, and concurrent store-batched watchlist scraping."
     },
     "backend-agent": {
-      "iteration_id": "iter-2026-12-12-08",
+      "iteration_id": "iter-2026-12-12-10",
       "status": "completed",
-      "summary": "Integrated atacadao and apoio in database.py and VtexAdapter (VTEX_STORE_PRESETS + _simulate_pickup_order_form + S2-1 wholesale_price/wholesale_min_qty extraction); 57 passed offline, 4 passed live."
+      "summary": "Implemented quote_pickup_batch (15-SKU chunking), lifespan httpx.AsyncClient pool, 5-min search TTL cache, concurrent store-batched run_watchlist_scrape(), and composite SQLite indexes; 70 passed offline."
     },
     "frontend-agent": {
-      "iteration_id": "iter-2026-12-12-08",
+      "iteration_id": "iter-2026-12-12-10",
       "status": "completed",
-      "summary": "Updated index.html, styles.css, and js/{search,dashboard,cart}.js for dynamic N-store rendering, wholesale badges, and overflow containment; design_audit_gate.py exit 0, 5 passed."
+      "summary": "Implemented AbortController cancellation and signal forwarding in frontend/js/{api,search}.js; 6 passed in test_frontend.py, design_audit_gate.py exit 0."
     },
     "test-runner-agent": {
-      "iteration_id": "iter-2026-12-12-08",
+      "iteration_id": "iter-2026-12-12-10",
       "status": "completed",
-      "summary": "Verified offline suite (.venv/bin/pytest -v: 57 passed, 4 deselected), design_audit_gate.py (exit 0), and memory_check.py (exit 0)."
+      "summary": "Verified offline suite (.venv/bin/pytest -v: 70 passed, 4 deselected), design_audit_gate.py (exit 0), and memory_check.py (exit 0)."
     },
     "critic-agent": {
-      "iteration_id": "iter-2026-12-12-08",
+      "iteration_id": "iter-2026-12-12-10",
       "status": "completed",
       "summary": "Gate 2 review APPROVE (spec_axis=PASS, standards_axis=PASS, veto_reasons=[])."
     }

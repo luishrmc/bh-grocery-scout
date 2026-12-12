@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from backend.scrapers.base import build_maps_url
+
 _SAO_PAULO_TZ = ZoneInfo("America/Sao_Paulo")
 
 _DEFAULT_STORES: tuple[tuple[str, str, str, str], ...] = (
@@ -38,6 +40,11 @@ CREATE TABLE IF NOT EXISTS store_sessions (
     cep TEXT NOT NULL,
     pickup_point_id TEXT,
     pickup_branch_name TEXT,
+    branch_address TEXT,
+    branch_neighborhood TEXT,
+    latitude REAL,
+    longitude REAL,
+    maps_url TEXT,
     seller_id TEXT NOT NULL DEFAULT '1',
     sales_channel TEXT NOT NULL DEFAULT '1',
     region_id TEXT,
@@ -85,7 +92,9 @@ CREATE TABLE IF NOT EXISTS price_history (
 );
 
 CREATE INDEX IF NOT EXISTS idx_sku_links_product_id ON sku_links(product_id);
+CREATE INDEX IF NOT EXISTS idx_sku_links_product_store ON sku_links(product_id, store_id);
 CREATE INDEX IF NOT EXISTS idx_price_history_sku_date ON price_history(sku_link_id, scraped_date DESC);
+CREATE INDEX IF NOT EXISTS idx_price_history_sku_stock_date ON price_history(sku_link_id, in_stock, scraped_date);
 """
 
 
@@ -146,6 +155,19 @@ def init_db(db_path: Path | str | None = None) -> Path:
                 "ALTER TABLE price_history ADD COLUMN in_store_now INTEGER NOT NULL DEFAULT 0 "
                 "CHECK (in_store_now IN (0, 1))"
             )
+        session_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(store_sessions)").fetchall()
+        }
+        for col_name, col_type in (
+            ("branch_address", "TEXT"),
+            ("branch_neighborhood", "TEXT"),
+            ("latitude", "REAL"),
+            ("longitude", "REAL"),
+            ("maps_url", "TEXT"),
+        ):
+            if col_name not in session_cols:
+                conn.execute(f"ALTER TABLE store_sessions ADD COLUMN {col_name} {col_type}")
         conn.executemany(
             """
             INSERT OR IGNORE INTO stores (slug, name, base_url, adapter_type)
@@ -189,6 +211,9 @@ def list_store_sessions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             item["cookies"] = json.loads(item.get("cookies_json") or "{}")
         except ValueError:
             item["cookies"] = {}
+        item["maps_url"] = item.get("maps_url") or build_maps_url(
+            item.get("latitude"), item.get("longitude")
+        )
         result.append(item)
     return result
 
@@ -200,6 +225,11 @@ def upsert_store_session(
     cep: str,
     pickup_point_id: str | None = None,
     pickup_branch_name: str | None = None,
+    branch_address: str | None = None,
+    branch_neighborhood: str | None = None,
+    latitude: float | None = None,
+    longitude: float | None = None,
+    maps_url: str | None = None,
     seller_id: str = "1",
     sales_channel: str = "1",
     region_id: str | None = None,
@@ -211,17 +241,26 @@ def upsert_store_session(
     if store is None:
         raise ValueError(f"Unknown store slug: {store_slug!r}")
     cookies_json = json.dumps(cookies or {}, sort_keys=True)
+    effective_maps_url = (
+        maps_url if maps_url is not None else build_maps_url(latitude, longitude)
+    )
     conn.execute(
         """
         INSERT INTO store_sessions (
             store_id, cep, pickup_point_id, pickup_branch_name,
+            branch_address, branch_neighborhood, latitude, longitude, maps_url,
             seller_id, sales_channel, region_id, cookies_json, user_agent, updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
         ON CONFLICT(store_id) DO UPDATE SET
             cep = excluded.cep,
             pickup_point_id = excluded.pickup_point_id,
             pickup_branch_name = excluded.pickup_branch_name,
+            branch_address = excluded.branch_address,
+            branch_neighborhood = excluded.branch_neighborhood,
+            latitude = excluded.latitude,
+            longitude = excluded.longitude,
+            maps_url = excluded.maps_url,
             seller_id = excluded.seller_id,
             sales_channel = excluded.sales_channel,
             region_id = excluded.region_id,
@@ -234,6 +273,11 @@ def upsert_store_session(
             cep,
             pickup_point_id,
             pickup_branch_name,
+            branch_address,
+            branch_neighborhood,
+            latitude,
+            longitude,
+            effective_maps_url,
             seller_id,
             sales_channel,
             region_id,
@@ -549,7 +593,12 @@ def get_watchlist_compare(conn: sqlite3.Connection, days: int = 30) -> dict[str,
             sl.*,
             s.slug AS store_slug,
             s.name AS store_name,
-            ss.pickup_branch_name AS pickup_branch_name
+            ss.pickup_branch_name AS pickup_branch_name,
+            ss.branch_address AS branch_address,
+            ss.branch_neighborhood AS branch_neighborhood,
+            ss.latitude AS latitude,
+            ss.longitude AS longitude,
+            ss.maps_url AS maps_url
         FROM sku_links sl
         JOIN stores s ON s.id = sl.store_id
         LEFT JOIN store_sessions ss ON ss.store_id = sl.store_id
@@ -622,6 +671,12 @@ def get_watchlist_compare(conn: sqlite3.Connection, days: int = 30) -> dict[str,
             "title": link["title"],
             "public_url": link["public_url"],
             "pickup_branch_name": link["pickup_branch_name"],
+            "branch_address": link["branch_address"],
+            "branch_neighborhood": link["branch_neighborhood"],
+            "latitude": link["latitude"],
+            "longitude": link["longitude"],
+            "maps_url": link["maps_url"]
+            or build_maps_url(link["latitude"], link["longitude"]),
             "latest_scraped_date": latest["scraped_date"] if latest is not None else None,
             "in_stock": in_stock,
             "shipping_estimate": latest["shipping_estimate"] if latest is not None else None,

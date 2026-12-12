@@ -1703,3 +1703,389 @@ def test_vtex_passive_wholesale_extraction_and_probe_resilience() -> None:
             assert q_oos.wholesale_min_qty is None
 
     asyncio.run(run())
+
+
+def test_store_adapter_quote_pickup_batch_fallback_for_two_arg_duck_adapter() -> None:
+    from backend.scrapers.base import StoreAdapter, invoke_quote_pickup_batch
+
+    class TwoArgAdapter:
+        async def resolve_pickup_session(
+            self, cep: str, pickup_point_id: str | None = None
+        ) -> StoreSessionConfig:
+            raise NotImplementedError
+
+        async def search_catalog(
+            self, query: str, session: StoreSessionConfig, limit: int = 10
+        ) -> list[CatalogCandidate]:
+            return []
+
+        async def quote_pickup(
+            self, candidate: CatalogCandidate, session: StoreSessionConfig
+        ) -> PickupQuote:
+            return PickupQuote(
+                store_slug=session.store_slug,
+                sku_id=candidate.sku_id,
+                seller_id=candidate.seller_id,
+                pickup_point_id=session.pickup_point_id,
+                in_stock=True,
+                shipping_estimate="0bd",
+                in_store_now=True,
+                price=12.5,
+                scraped_date="2026-12-12",
+            )
+
+    adapter = TwoArgAdapter()
+    session = StoreSessionConfig(
+        store_slug="supernosso",
+        base_url="https://www.supernosso.com",
+        cep="31270110",
+        pickup_point_id="pp-1",
+    )
+    cands = [
+        CatalogCandidate(sku_id=f"sku-{i}", product_id=f"p-{i}", title=f"Item {i} 1kg")
+        for i in range(6)
+    ]
+
+    async def run() -> None:
+        direct = await StoreAdapter.quote_pickup_batch(adapter, cands, session)  # type: ignore[arg-type]
+        via_helper = await invoke_quote_pickup_batch(adapter, cands, session)  # type: ignore[arg-type]
+        assert [q.sku_id for q in direct] == [f"sku-{i}" for i in range(6)]
+        assert [q.sku_id for q in via_helper] == [f"sku-{i}" for i in range(6)]
+        assert await invoke_quote_pickup_batch(adapter, [], session) == []  # type: ignore[arg-type]
+
+    asyncio.run(run())
+
+
+def test_vtex_quote_pickup_batch_chunks_15_maps_item_index_and_updates_session() -> None:
+    sim_requests: list[list[str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/checkout/pub/orderForms/simulation":
+            payload = json.loads(request.content.decode("utf-8"))
+            req_ids = [str(it["id"]) for it in payload["items"]]
+            sim_requests.append(req_ids)
+
+            if len(req_ids) == 15:
+                items = []
+                logistics_info = []
+                for req_idx in reversed(range(15)):
+                    sku_id = req_ids[req_idx]
+                    extra_tags: dict[str, Any] = {}
+                    if sku_id == "sku-2":
+                        extra_tags = {
+                            "priceTables": [{"minQuantity": 3, "value": 1800}]
+                        }
+                    items.append(
+                        {
+                            "id": sku_id,
+                            "requestIndex": req_idx,
+                            "availability": "available" if sku_id != "sku-5" else "withoutStock",
+                            "sellingPrice": 2000 + req_idx * 100,
+                            "listPrice": 2500 + req_idx * 100,
+                            **extra_tags,
+                        }
+                    )
+                for resp_idx, item in enumerate(items):
+                    logistics_info.append(
+                        {
+                            "itemIndex": resp_idx,
+                            "slas": [
+                                {
+                                    "id": "delivery-1",
+                                    "deliveryChannel": "delivery",
+                                    "shippingEstimate": "1bd",
+                                },
+                                {
+                                    "id": "pp-new",
+                                    "pickupPointId": "pp-new",
+                                    "deliveryChannel": "pickup-in-point",
+                                    "shippingEstimate": "0bd" if item["id"] != "sku-1" else "2bd",
+                                    "pickupStoreInfo": {
+                                        "friendlyName": "LOJA BATCH",
+                                        "address": {
+                                            "street": "Av. Portugal",
+                                            "number": "2500",
+                                            "neighborhood": "Itapoã",
+                                            "city": "Belo Horizonte",
+                                            "state": "MG",
+                                            "postalCode": "31710-400",
+                                            "geoCoordinates": [-43.9555, -19.8444],
+                                        },
+                                    },
+                                },
+                            ],
+                        }
+                    )
+                logistics_info.reverse()
+                return httpx.Response(200, json={"items": items, "logisticsInfo": logistics_info})
+
+            items = [
+                {
+                    "id": sku_id,
+                    "availability": "available",
+                    "sellingPrice": 1500 + idx * 100,
+                    "listPrice": 1800,
+                }
+                for idx, sku_id in enumerate(req_ids)
+            ]
+            logistics_info = [
+                {
+                    "itemIndex": idx,
+                    "slas": [
+                        {
+                            "id": "pp-new",
+                            "pickupPointId": "pp-new",
+                            "deliveryChannel": "pickup-in-point",
+                            "shippingEstimate": "2h",
+                        }
+                    ],
+                }
+                for idx in range(len(req_ids))
+            ]
+            return httpx.Response(200, json={"items": items, "logisticsInfo": logistics_info})
+        return httpx.Response(404)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = VtexAdapter("supernosso", "https://www.supernosso.com", client=client)
+            session = StoreSessionConfig(
+                store_slug="supernosso",
+                base_url="https://www.supernosso.com",
+                cep="31270110",
+                pickup_point_id="pp-old",
+                pickup_point_pinned=False,
+            )
+            cands = [
+                CatalogCandidate(sku_id=f"sku-{i}", product_id=f"p-{i}", title=f"Arroz {i} 5kg")
+                for i in range(18)
+            ]
+            quotes = await adapter.quote_pickup_batch(cands, session)
+
+            assert len(sim_requests) == 2
+            assert len(sim_requests[0]) == 15
+            assert len(sim_requests[1]) == 3
+            assert [q.sku_id for q in quotes] == [f"sku-{i}" for i in range(18)]
+
+            assert quotes[0].in_stock is True
+            assert quotes[0].price == 20.0
+            assert quotes[0].in_store_now is True
+            assert quotes[1].in_store_now is False
+            assert quotes[1].shipping_estimate == "2bd"
+            assert quotes[2].wholesale_price == 18.0
+            assert quotes[2].wholesale_min_qty == 3
+            assert quotes[5].in_stock is False
+            assert quotes[17].price == 17.0
+            assert quotes[17].in_store_now is True
+            assert session.pickup_point_id == "pp-new"
+            assert session.pickup_branch_name == "LOJA BATCH"
+            assert session.latitude == -19.8444
+
+    asyncio.run(run())
+
+
+def test_vtex_quote_pickup_batch_partial_fallback_and_teaser_isolation() -> None:
+    single_sim_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path != "/api/checkout/pub/orderForms/simulation":
+            return httpx.Response(404)
+        payload = json.loads(request.content.decode("utf-8"))
+        req_ids = [str(it["id"]) for it in payload["items"]]
+
+        if len(req_ids) > 1 and "err-1" in req_ids:
+            return httpx.Response(500, json={"error": "chunk error"})
+
+        if len(req_ids) > 1 and "iso-1" in req_ids:
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"id": "iso-1", "availability": "available", "sellingPrice": 1000},
+                        {"id": "iso-2", "availability": "available", "sellingPrice": 1200},
+                    ],
+                    "logisticsInfo": [
+                        {
+                            "itemIndex": 0,
+                            "slas": [
+                                {
+                                    "id": "pp-1",
+                                    "pickupPointId": "pp-1",
+                                    "deliveryChannel": "pickup-in-point",
+                                    "shippingEstimate": "0bd",
+                                }
+                            ],
+                        },
+                        {
+                            "itemIndex": 1,
+                            "slas": [
+                                {
+                                    "id": "pp-1",
+                                    "pickupPointId": "pp-1",
+                                    "deliveryChannel": "pickup-in-point",
+                                    "shippingEstimate": "0bd",
+                                }
+                            ],
+                        },
+                    ],
+                    "ratesAndBenefitsData": {
+                        "teaser": [
+                            {
+                                "conditions": {"minimumQuantity": 3},
+                                "effects": {
+                                    "parameters": [{"name": "nominalDiscount", "value": "2.00"}]
+                                },
+                            }
+                        ]
+                    },
+                },
+            )
+
+        sku_id = req_ids[0]
+        single_sim_calls.append(sku_id)
+        if sku_id == "iso-1":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [{"id": "iso-1", "availability": "available", "sellingPrice": 1000}],
+                    "logisticsInfo": [
+                        {
+                            "itemIndex": 0,
+                            "slas": [
+                                {
+                                    "id": "pp-1",
+                                    "pickupPointId": "pp-1",
+                                    "deliveryChannel": "pickup-in-point",
+                                    "shippingEstimate": "0bd",
+                                }
+                            ],
+                        }
+                    ],
+                    "ratesAndBenefitsData": {
+                        "teaser": [
+                            {
+                                "conditions": {"minimumQuantity": 3},
+                                "effects": {
+                                    "parameters": [{"name": "nominalDiscount", "value": "2.00"}]
+                                },
+                            }
+                        ]
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "items": [{"id": sku_id, "availability": "available", "sellingPrice": 1200}],
+                "logisticsInfo": [
+                    {
+                        "itemIndex": 0,
+                        "slas": [
+                            {
+                                "id": "pp-1",
+                                "pickupPointId": "pp-1",
+                                "deliveryChannel": "pickup-in-point",
+                                "shippingEstimate": "0bd",
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = VtexAdapter("supernosso", "https://www.supernosso.com", client=client)
+            session = StoreSessionConfig(
+                store_slug="supernosso",
+                base_url="https://www.supernosso.com",
+                cep="31270110",
+                pickup_point_id="pp-1",
+            )
+            cands_err = [
+                CatalogCandidate(sku_id="err-1", product_id="p1", title="Item A 1kg"),
+                CatalogCandidate(sku_id="ok-2", product_id="p2", title="Item B 1kg"),
+            ]
+            quotes_err = await adapter.quote_pickup_batch(cands_err, session)
+            assert [q.price for q in quotes_err] == [12.0, 12.0]
+
+            cands_iso = [
+                CatalogCandidate(sku_id="iso-1", product_id="p3", title="Item C 1kg"),
+                CatalogCandidate(sku_id="iso-2", product_id="p4", title="Item D 1kg"),
+            ]
+            quotes_iso = await adapter.quote_pickup_batch(cands_iso, session)
+            assert quotes_iso[0].wholesale_price == 8.0
+            assert quotes_iso[0].wholesale_min_qty == 3
+            assert quotes_iso[1].wholesale_price is None
+            assert quotes_iso[1].wholesale_min_qty is None
+            assert "iso-1" in single_sim_calls and "iso-2" in single_sim_calls
+
+    asyncio.run(run())
+
+
+def test_run_cli_uses_pooled_client_and_quote_pickup_batch(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from backend.scrapers import vtex as vtex_mod
+
+    batch_calls: list[str] = []
+
+    class FakeCliAdapter:
+        def __init__(
+            self, store_slug: str, base_url: str, client: httpx.AsyncClient | None = None
+        ) -> None:
+            self.store_slug = store_slug
+            self.base_url = base_url
+            self.client = client
+
+        async def resolve_pickup_session(self, cep: str) -> StoreSessionConfig:
+            return StoreSessionConfig(
+                store_slug=self.store_slug,
+                base_url=self.base_url,
+                cep=cep,
+                pickup_point_id=f"pp-{self.store_slug}",
+                pickup_point_name=f"Branch {self.store_slug}",
+            )
+
+        async def search_catalog(
+            self, query: str, session: StoreSessionConfig, limit: int = 10
+        ) -> list[CatalogCandidate]:
+            return [
+                CatalogCandidate(
+                    sku_id=f"{self.store_slug}-1",
+                    product_id="p1",
+                    title="Arroz 5kg",
+                )
+            ]
+
+        async def quote_pickup_batch(
+            self,
+            candidates: list[CatalogCandidate],
+            session: StoreSessionConfig,
+            quantity: int = 1,
+        ) -> list[PickupQuote]:
+            assert self.client is not None
+            batch_calls.append(self.store_slug)
+            return [
+                PickupQuote(
+                    store_slug=self.store_slug,
+                    sku_id=c.sku_id,
+                    seller_id=c.seller_id,
+                    pickup_point_id=session.pickup_point_id,
+                    in_stock=True,
+                    shipping_estimate="0bd",
+                    in_store_now=True,
+                    price=22.5,
+                    unit_price=4.5,
+                    unit_type="kg",
+                    scraped_date="2026-12-12",
+                )
+                for c in candidates
+            ]
+
+    monkeypatch.setattr(vtex_mod, "VtexAdapter", FakeCliAdapter)
+    exit_code = asyncio.run(vtex_mod._run_cli("arroz 5kg", "31270110", "all", 5))
+    assert exit_code == 0
+    assert set(batch_calls) == set(vtex_mod.DEFAULT_VTEX_STORES)
+    out = capsys.readouterr().out
+    for slug in vtex_mod.DEFAULT_VTEX_STORES:
+        assert f"[{slug}]" in out

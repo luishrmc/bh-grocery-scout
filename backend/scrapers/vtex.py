@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import http.cookiejar
 import json
 import math
 import os
@@ -28,13 +29,16 @@ from backend.scrapers.base import (
     StoreSessionConfig,
     UnitType,
     _to_base_units,
+    build_maps_url,
     extract_pack_units,
     is_in_store_estimate,
     normalize_unit_price,
+    normalize_wgs84_coords,
 )
 
 _SAO_PAULO_TZ = ZoneInfo("America/Sao_Paulo")
 _DEFAULT_TIMEOUT = 15.0
+_BATCH_SIM_CHUNK_SIZE = 15
 _DEFAULT_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -43,6 +47,14 @@ _DEFAULT_HEADERS = {
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
 }
+HTTP_POOL_LIMITS = httpx.Limits(max_connections=40, max_keepalive_connections=20)
+
+
+class _StatelessCookieJar(http.cookiejar.CookieJar):
+    """CookieJar that ignores Set-Cookie headers so a shared pool never leaks CEP state."""
+
+    def extract_cookies(self, response: Any, request: Any) -> None:
+        return None
 
 @dataclass(frozen=True, slots=True)
 class VtexStorePreset:
@@ -412,13 +424,16 @@ def _extract_wholesale_from_simulation(
     sim_item: dict[str, Any],
     base_price: float,
     quantity: int = 1,
+    *,
+    include_cart_wholesale: bool = True,
 ) -> tuple[float | None, int | None]:
     candidates: list[tuple[float, int]] = []
 
     table_sources: list[Any] = [
         sim_item.get("priceTables"),
-        data.get("priceTables"),
     ]
+    if include_cart_wholesale:
+        table_sources.append(data.get("priceTables"))
     if isinstance(sim_item.get("priceTable"), list):
         table_sources.append(sim_item.get("priceTable"))
 
@@ -437,7 +452,7 @@ def _extract_wholesale_from_simulation(
             if tier_price is not None and 0 < tier_price < base_price:
                 candidates.append((tier_price, min_qty))
 
-    rates = data.get("ratesAndBenefitsData")
+    rates = data.get("ratesAndBenefitsData") if include_cart_wholesale else None
     if isinstance(rates, dict):
         for key in ("teaser", "rateAndBenefitsIdentifiers"):
             teasers = rates.get(key)
@@ -501,6 +516,115 @@ def _extract_wholesale_from_simulation(
         return (None, None)
     best_price, best_qty = min(candidates, key=lambda item: (item[0], item[1]))
     return (best_price, best_qty)
+
+
+def _has_unscoped_cart_wholesale(data: dict[str, Any]) -> bool:
+    """Return True if simulation response has cart-level wholesale tables/teasers."""
+    cart_tables = data.get("priceTables")
+    if isinstance(cart_tables, list) and any(
+        isinstance(row, dict)
+        and _parse_min_qty(
+            row.get("minQuantity") or row.get("minimumQuantity") or row.get("min_qty")
+        )
+        is not None
+        for row in cart_tables
+    ):
+        return True
+    rates = data.get("ratesAndBenefitsData")
+    if isinstance(rates, dict):
+        for key in ("teaser", "rateAndBenefitsIdentifiers"):
+            teasers = rates.get(key)
+            if not isinstance(teasers, list):
+                continue
+            for teaser in teasers:
+                if not isinstance(teaser, dict):
+                    continue
+                conditions = teaser.get("conditions")
+                if _has_payment_method_condition(conditions):
+                    continue
+                if isinstance(conditions, dict) and _parse_min_qty(
+                    conditions.get("minimumQuantity")
+                ) is not None:
+                    return True
+    return False
+
+
+def _clean_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _format_vtex_address(addr: dict[str, Any] | None) -> str | None:
+    """Format a VTEX address dict into a concise single-line Brazilian street address."""
+    if not isinstance(addr, dict):
+        return None
+    street = _clean_str(addr.get("street"))
+    number = _clean_str(addr.get("number"))
+    complement = _clean_str(addr.get("complement"))
+    neighborhood = _clean_str(addr.get("neighborhood"))
+    city = _clean_str(addr.get("city"))
+    state = _clean_str(addr.get("state"))
+    postal_code = _clean_str(addr.get("postalCode"))
+
+    if street and number:
+        street_line: str | None = f"{street}, {number}"
+    else:
+        street_line = street or number
+    if street_line and complement:
+        street_line = f"{street_line} - {complement}"
+
+    if city and state:
+        city_state: str | None = f"{city}/{state}"
+    else:
+        city_state = city or state
+
+    segments = [seg for seg in (street_line, neighborhood, city_state, postal_code) if seg]
+    return ", ".join(segments) if segments else None
+
+
+def _extract_geo_coordinates(addr: dict[str, Any] | None) -> tuple[float | None, float | None]:
+    """Parse VTEX GeoJSON [longitude, latitude] (or dict/string fallback) into (lat, lng)."""
+    if not isinstance(addr, dict):
+        return (None, None)
+    geo = addr.get("geoCoordinates")
+    raw_lat: Any = None
+    raw_lng: Any = None
+    if isinstance(geo, (list, tuple)) and len(geo) >= 2:
+        raw_lng, raw_lat = geo[0], geo[1]
+    elif isinstance(geo, dict):
+        raw_lat = geo.get("latitude") if geo.get("latitude") is not None else geo.get("lat")
+        raw_lng = (
+            geo.get("longitude")
+            if geo.get("longitude") is not None
+            else geo.get("lng")
+            if geo.get("lng") is not None
+            else geo.get("lon")
+        )
+    elif isinstance(geo, str) and geo.strip():
+        parts = [p.strip() for p in re.split(r"[,;]", geo) if p.strip()]
+        if len(parts) >= 2:
+            raw_lng, raw_lat = parts[0], parts[1]
+
+    coords = normalize_wgs84_coords(raw_lat, raw_lng)
+    return coords if coords is not None else (None, None)
+
+
+def _extract_pickup_location(
+    container: dict[str, Any] | None,
+) -> tuple[str | None, str | None, float | None, float | None, str | None]:
+    """Extract (branch_address, branch_neighborhood, lat, lng, maps_url) from a VTEX container."""
+    if not isinstance(container, dict):
+        return (None, None, None, None, None)
+    addr = container.get("address")
+    if not isinstance(addr, dict):
+        return (None, None, None, None, None)
+    branch_address = _format_vtex_address(addr)
+    branch_neighborhood = _clean_str(addr.get("neighborhood"))
+    latitude, longitude = _extract_geo_coordinates(addr)
+    maps_url = build_maps_url(latitude, longitude)
+    return (branch_address, branch_neighborhood, latitude, longitude, maps_url)
 
 
 class VtexAdapter:
@@ -633,6 +757,7 @@ class VtexAdapter:
 
         selected_id = pickup_point_id
         selected_name: str | None = None
+        selected_container: dict[str, Any] | None = None
 
         if selected_id is not None:
             for item in sorted_items:
@@ -640,6 +765,7 @@ class VtexAdapter:
                 pp_id = pp.get("id") or item.get("id")
                 if pp_id == selected_id:
                     selected_name = pp.get("friendlyName") or pp.get("name")
+                    selected_container = pp if isinstance(pp.get("address"), dict) else item
                     break
         else:
             if not sorted_items:
@@ -654,10 +780,15 @@ class VtexAdapter:
             )
             selected_id = pp.get("id") or nearest.get("id")
             selected_name = pp.get("friendlyName") or pp.get("name")
+            selected_container = pp if isinstance(pp.get("address"), dict) else nearest
             if not selected_id:
                 raise StoreAdapterError(
                     f"{self.store_slug} pickup point missing id for CEP {digits_cep}"
                 )
+
+        branch_address, branch_neighborhood, latitude, longitude, maps_url = (
+            _extract_pickup_location(selected_container)
+        )
 
         preset = self._resolve_preset()
         sales_channel = preset.sales_channel
@@ -686,6 +817,11 @@ class VtexAdapter:
             pickup_point_name=selected_name,
             pickup_branch_name=selected_name,
             pickup_point_pinned=pickup_point_id is not None,
+            branch_address=branch_address,
+            branch_neighborhood=branch_neighborhood,
+            latitude=latitude,
+            longitude=longitude,
+            maps_url=maps_url,
             sales_channel=sales_channel,
             region_id=region_id,
             user_agent=override_ua,
@@ -826,44 +962,53 @@ class VtexAdapter:
                     region_id=session.region_id,
                 )
                 if candidates is not None:
-                    if len(candidates) < 3 and pack_info is not None:
-                        base_query, target_pack = pack_info
-                        regional_base = await self._search_intelligent(
-                            base_query,
-                            clean_query,
-                            session,
-                            is_count,
-                            region_id=session.region_id,
-                            pack_filter=target_pack,
-                        )
-                        if regional_base:
-                            candidates = _merge_candidates(candidates, regional_base)
-                    if (
-                        preset.allow_unregioned_is_fallback
-                        and len(candidates) < 3
-                        and session.region_id
-                    ):
-                        national_exact = await self._search_intelligent(
-                            clean_query,
-                            clean_query,
-                            session,
-                            is_count,
-                            region_id=None,
-                        )
-                        if national_exact:
-                            candidates = _merge_candidates(candidates, national_exact)
-                        if len(candidates) < 3 and pack_info is not None:
+                    if len(candidates) < 3:
+                        fallback_coros: list[Any] = []
+                        if pack_info is not None:
                             base_query, target_pack = pack_info
-                            national_base = await self._search_intelligent(
-                                base_query,
-                                clean_query,
-                                session,
-                                is_count,
-                                region_id=None,
-                                pack_filter=target_pack,
+                            fallback_coros.append(
+                                self._search_intelligent(
+                                    base_query,
+                                    clean_query,
+                                    session,
+                                    is_count,
+                                    region_id=session.region_id,
+                                    pack_filter=target_pack,
+                                )
                             )
-                            if national_base:
-                                candidates = _merge_candidates(candidates, national_base)
+                        if preset.allow_unregioned_is_fallback and session.region_id:
+                            fallback_coros.append(
+                                self._search_intelligent(
+                                    clean_query,
+                                    clean_query,
+                                    session,
+                                    is_count,
+                                    region_id=None,
+                                )
+                            )
+                            if pack_info is not None:
+                                base_query, target_pack = pack_info
+                                fallback_coros.append(
+                                    self._search_intelligent(
+                                        base_query,
+                                        clean_query,
+                                        session,
+                                        is_count,
+                                        region_id=None,
+                                        pack_filter=target_pack,
+                                    )
+                                )
+                        if fallback_coros:
+                            fallback_results = await asyncio.gather(
+                                *fallback_coros, return_exceptions=True
+                            )
+                            for res in fallback_results:
+                                if isinstance(res, StoreAdapterError):
+                                    continue
+                                if isinstance(res, Exception):
+                                    raise res
+                                if res:
+                                    candidates = _merge_candidates(candidates, res)
                     candidates.sort(key=lambda cand: -_relevance_score(clean_query, cand.title))
                     return candidates[:limit]
             except StoreAdapterError:
@@ -931,6 +1076,13 @@ class VtexAdapter:
             and isinstance(logistics_info[0], dict)
             else {}
         )
+        pickup_slas = self._filter_pickup_slas(sim_log, session)
+        return data, sim_item, pickup_slas
+
+    def _filter_pickup_slas(
+        self, sim_log: dict[str, Any], session: StoreSessionConfig
+    ) -> list[dict[str, Any]]:
+        """Filter simulation logisticsInfo SLAs strictly to pickup-in-point."""
         slas = sim_log.get("slas") or []
         pickup_slas = [
             sla
@@ -948,7 +1100,7 @@ class VtexAdapter:
                 pickup_slas = matched_slas
             elif session.pickup_point_pinned:
                 pickup_slas = []
-        return data, sim_item, pickup_slas
+        return pickup_slas
 
     async def _simulate_single_pickup_price(
         self,
@@ -1022,28 +1174,36 @@ class VtexAdapter:
         except StoreAdapterError:
             return (None, None)
 
-    async def quote_pickup(
-        self, candidate: CatalogCandidate, session: StoreSessionConfig, quantity: int = 1
-    ) -> PickupQuote:
-        """Simulate checkout orderForm strictly for pickup-in-point with zero delivery fallback."""
-        data, sim_item, pickup_slas = await self._simulate_pickup_order_form(
-            candidate, session, quantity
-        )
-
-        scraped_date = _today_sao_paulo()
+    def _build_quote_from_sim_entry(
+        self,
+        candidate: CatalogCandidate,
+        session: StoreSessionConfig,
+        data: dict[str, Any],
+        sim_item: dict[str, Any],
+        pickup_slas: list[dict[str, Any]],
+        *,
+        quantity: int = 1,
+        scraped_date: str | None = None,
+        include_cart_wholesale: bool = True,
+    ) -> tuple[PickupQuote, float | None]:
+        """Build a PickupQuote from a single simulation item and its filtered pickup SLAs."""
+        resolved_date = scraped_date or _today_sao_paulo()
         public_url = candidate.public_url or self._to_public_url(candidate.product_url)
         availability = sim_item.get("availability")
         if availability != "available" or not pickup_slas:
-            return PickupQuote(
-                store_slug=self.store_slug,
-                sku_id=candidate.sku_id,
-                seller_id=candidate.seller_id,
-                pickup_point_id=session.pickup_point_id,
-                pickup_branch_name=session.pickup_branch_name or session.pickup_point_name,
-                delivery_channel="pickup-in-point",
-                in_stock=False,
-                public_url=public_url,
-                scraped_date=scraped_date,
+            return (
+                PickupQuote(
+                    store_slug=self.store_slug,
+                    sku_id=candidate.sku_id,
+                    seller_id=candidate.seller_id,
+                    pickup_point_id=session.pickup_point_id,
+                    pickup_branch_name=session.pickup_branch_name or session.pickup_point_name,
+                    delivery_channel="pickup-in-point",
+                    in_stock=False,
+                    public_url=public_url,
+                    scraped_date=resolved_date,
+                ),
+                None,
             )
 
         selected_sla = min(pickup_slas, key=_sla_sort_key)
@@ -1071,29 +1231,58 @@ class VtexAdapter:
             or session.pickup_point_name
         )
         branch_name = str(branch_name_raw).strip() if branch_name_raw else None
-        if not session.pickup_point_pinned and resolved_pp_id:
-            if resolved_pp_id != session.pickup_point_id:
-                session.pickup_point_id = str(resolved_pp_id)
-                if branch_name:
-                    session.pickup_point_name = branch_name
-                    session.pickup_branch_name = branch_name
-            elif branch_name and not session.pickup_branch_name:
+        sla_address, sla_neighborhood, sla_lat, sla_lng, sla_maps_url = (
+            _extract_pickup_location(
+                pickup_store_info if isinstance(pickup_store_info, dict) else None
+            )
+        )
+        if (
+            not session.pickup_point_pinned
+            and resolved_pp_id
+            and str(resolved_pp_id) != session.pickup_point_id
+        ):
+            session.pickup_point_id = str(resolved_pp_id)
+            if branch_name:
+                session.pickup_point_name = branch_name
                 session.pickup_branch_name = branch_name
+            session.branch_address = sla_address
+            session.branch_neighborhood = sla_neighborhood
+            session.latitude = sla_lat
+            session.longitude = sla_lng
+            session.maps_url = sla_maps_url
+        elif resolved_pp_id and str(resolved_pp_id) == session.pickup_point_id:
+            if branch_name and not session.pickup_branch_name:
+                session.pickup_branch_name = branch_name
+            if session.branch_address is None and sla_address is not None:
+                session.branch_address = sla_address
+            if session.branch_neighborhood is None and sla_neighborhood is not None:
+                session.branch_neighborhood = sla_neighborhood
+            if session.latitude is None and sla_lat is not None:
+                session.latitude = sla_lat
+            if session.longitude is None and sla_lng is not None:
+                session.longitude = sla_lng
+            if session.maps_url is None:
+                session.maps_url = sla_maps_url or build_maps_url(
+                    session.latitude, session.longitude
+                )
         raw_selling = sim_item.get("sellingPrice")
         if raw_selling is None:
             raw_selling = sim_item.get("price")
         price = _cents_to_brl(raw_selling)
         if price is None:
-            return PickupQuote(
-                store_slug=self.store_slug,
-                sku_id=candidate.sku_id,
-                seller_id=candidate.seller_id,
-                pickup_point_id=resolved_pp_id,
-                pickup_branch_name=branch_name,
-                delivery_channel="pickup-in-point",
-                in_stock=False,
-                public_url=public_url,
-                scraped_date=scraped_date,
+            return (
+                PickupQuote(
+                    store_slug=self.store_slug,
+                    sku_id=candidate.sku_id,
+                    seller_id=candidate.seller_id,
+                    pickup_point_id=resolved_pp_id,
+                    pickup_branch_name=branch_name,
+                    delivery_channel="pickup-in-point",
+                    in_stock=False,
+                    public_url=public_url,
+                    scraped_date=resolved_date,
+                ),
+                None,
             )
 
         list_price = _cents_to_brl(sim_item.get("listPrice"))
@@ -1104,37 +1293,281 @@ class VtexAdapter:
             unit_multiplier=candidate.unit_multiplier,
         )
         wholesale_price, wholesale_min_qty = _extract_wholesale_from_simulation(
-            data, sim_item, price, quantity=quantity
+            data,
+            sim_item,
+            price,
+            quantity=quantity,
+            include_cart_wholesale=include_cart_wholesale,
         )
-        if wholesale_price is None and quantity == 1:
-            wholesale_price, wholesale_min_qty = await self._probe_wholesale_tier(
-                candidate, session, sim_item, price
-            )
         if wholesale_price is not None and (
             wholesale_price >= price or wholesale_min_qty is None or wholesale_min_qty < 2
         ):
             wholesale_price = None
             wholesale_min_qty = None
 
-        return PickupQuote(
-            store_slug=self.store_slug,
-            sku_id=candidate.sku_id,
-            seller_id=candidate.seller_id,
-            pickup_point_id=resolved_pp_id,
-            pickup_branch_name=branch_name,
-            delivery_channel="pickup-in-point",
-            in_stock=True,
-            shipping_estimate=shipping_estimate,
-            in_store_now=in_store_now,
-            price=price,
-            list_price=list_price,
-            unit_price=unit_norm.unit_price if unit_norm else None,
-            unit_type=unit_norm.unit_type if unit_norm else None,
-            wholesale_price=wholesale_price,
-            wholesale_min_qty=wholesale_min_qty,
-            public_url=public_url,
-            scraped_date=scraped_date,
+        return (
+            PickupQuote(
+                store_slug=self.store_slug,
+                sku_id=candidate.sku_id,
+                seller_id=candidate.seller_id,
+                pickup_point_id=resolved_pp_id,
+                pickup_branch_name=branch_name,
+                delivery_channel="pickup-in-point",
+                in_stock=True,
+                shipping_estimate=shipping_estimate,
+                in_store_now=in_store_now,
+                price=price,
+                list_price=list_price,
+                unit_price=unit_norm.unit_price if unit_norm else None,
+                unit_type=unit_norm.unit_type if unit_norm else None,
+                wholesale_price=wholesale_price,
+                wholesale_min_qty=wholesale_min_qty,
+                public_url=public_url,
+                scraped_date=resolved_date,
+            ),
+            price,
         )
+
+    async def quote_pickup(
+        self, candidate: CatalogCandidate, session: StoreSessionConfig, quantity: int = 1
+    ) -> PickupQuote:
+        """Simulate checkout orderForm strictly for pickup-in-point with zero delivery fallback."""
+        data, sim_item, pickup_slas = await self._simulate_pickup_order_form(
+            candidate, session, quantity
+        )
+        quote_obj, price = self._build_quote_from_sim_entry(
+            candidate,
+            session,
+            data,
+            sim_item,
+            pickup_slas,
+            quantity=quantity,
+            include_cart_wholesale=True,
+        )
+        if quote_obj.in_stock and price is not None and quote_obj.wholesale_price is None and quantity == 1:
+            wholesale_price, wholesale_min_qty = await self._probe_wholesale_tier(
+                candidate, session, sim_item, price
+            )
+            if wholesale_price is not None and (
+                wholesale_price >= price or wholesale_min_qty is None or wholesale_min_qty < 2
+            ):
+                wholesale_price = None
+                wholesale_min_qty = None
+            if wholesale_price is not None:
+                quote_obj = quote_obj.model_copy(
+                    update={
+                        "wholesale_price": wholesale_price,
+                        "wholesale_min_qty": wholesale_min_qty,
+                    }
+                )
+        return quote_obj
+
+    async def quote_pickup_batch(
+        self,
+        candidates: list[CatalogCandidate],
+        session: StoreSessionConfig,
+        quantity: int = 1,
+    ) -> list[PickupQuote]:
+        """Batch-simulate up to 15 SKUs per orderForms/simulation request with safe single-SKU fallback."""
+        if not candidates:
+            return []
+
+        digits_cep = _clean_cep(session.cep)
+        chunks = [
+            candidates[i : i + _BATCH_SIM_CHUNK_SIZE]
+            for i in range(0, len(candidates), _BATCH_SIM_CHUNK_SIZE)
+        ]
+        chunk_sem = asyncio.Semaphore(4)
+        single_sem = asyncio.Semaphore(5)
+
+        async def _quote_single_bounded(cand: CatalogCandidate) -> PickupQuote:
+            async with single_sem:
+                return await self.quote_pickup(cand, session, quantity=quantity)
+
+        async def _simulate_chunk(chunk: list[CatalogCandidate]) -> list[PickupQuote]:
+            payload = {
+                "items": [
+                    {
+                        "id": cand.sku_id,
+                        "quantity": quantity,
+                        "seller": cand.seller_id or session.seller_id,
+                    }
+                    for cand in chunk
+                ],
+                "postalCode": digits_cep,
+                "country": "BRA",
+            }
+            async with chunk_sem:
+                try:
+                    data = await self._request_json(
+                        "POST",
+                        "/api/checkout/pub/orderForms/simulation",
+                        params={"sc": session.sales_channel},
+                        json_body=payload,
+                        cookies=session.cookies,
+                        user_agent=session.user_agent,
+                    )
+                except StoreAdapterError:
+                    if len(chunk) == 1:
+                        raise
+                    return list(await asyncio.gather(*(_quote_single_bounded(c) for c in chunk)))
+
+            if not isinstance(data, dict):
+                if len(chunk) == 1:
+                    raise StoreAdapterError(
+                        f"{self.store_slug} unexpected simulation payload: {type(data).__name__}"
+                    )
+                return list(await asyncio.gather(*(_quote_single_bounded(c) for c in chunk)))
+
+            items = data.get("items")
+            logistics_info = data.get("logisticsInfo")
+            if not isinstance(items, list) or not isinstance(logistics_info, list):
+                if len(chunk) == 1:
+                    items = items if isinstance(items, list) else []
+                    logistics_info = logistics_info if isinstance(logistics_info, list) else []
+                else:
+                    return list(await asyncio.gather(*(_quote_single_bounded(c) for c in chunk)))
+
+            logistics_by_index: dict[int, dict[str, Any]] = {}
+            for pos, entry in enumerate(logistics_info):
+                if not isinstance(entry, dict):
+                    continue
+                raw_idx = entry.get("itemIndex")
+                idx_key = (
+                    raw_idx
+                    if isinstance(raw_idx, int) and not isinstance(raw_idx, bool)
+                    else pos
+                )
+                logistics_by_index[idx_key] = entry
+
+            items_by_req_idx: dict[int, tuple[int, dict[str, Any]]] = {}
+            has_req_index = any(
+                isinstance(it, dict)
+                and isinstance(it.get("requestIndex"), int)
+                and not isinstance(it.get("requestIndex"), bool)
+                for it in items
+            )
+            if has_req_index:
+                for resp_idx, sim_item in enumerate(items):
+                    if not isinstance(sim_item, dict):
+                        continue
+                    req_idx = sim_item.get("requestIndex")
+                    if (
+                        isinstance(req_idx, int)
+                        and not isinstance(req_idx, bool)
+                        and 0 <= req_idx < len(chunk)
+                        and str(sim_item.get("id") or "") == str(chunk[req_idx].sku_id)
+                        and resp_idx in logistics_by_index
+                    ):
+                        items_by_req_idx[req_idx] = (resp_idx, sim_item)
+            elif len(items) == len(chunk):
+                positional_ok = all(
+                    isinstance(items[i], dict)
+                    and str(items[i].get("id") or "") == str(chunk[i].sku_id)
+                    and i in logistics_by_index
+                    for i in range(len(chunk))
+                )
+                if positional_ok:
+                    for i in range(len(chunk)):
+                        items_by_req_idx[i] = (i, items[i])
+
+            if not items_by_req_idx and len({c.sku_id for c in chunk}) == len(chunk):
+                sku_to_req = {str(c.sku_id): i for i, c in enumerate(chunk)}
+                for resp_idx, sim_item in enumerate(items):
+                    if not isinstance(sim_item, dict):
+                        continue
+                    sku_key = str(sim_item.get("id") or "")
+                    req_idx = sku_to_req.get(sku_key)
+                    if req_idx is not None and resp_idx in logistics_by_index:
+                        items_by_req_idx[req_idx] = (resp_idx, sim_item)
+
+            unscoped_cart_wholesale = len(chunk) > 1 and _has_unscoped_cart_wholesale(data)
+            scraped_date = _today_sao_paulo()
+            results: list[PickupQuote | None] = [None] * len(chunk)
+            fallback_indices: list[int] = []
+            probe_tasks: list[tuple[int, CatalogCandidate, dict[str, Any], float]] = []
+
+            for req_idx, cand in enumerate(chunk):
+                matched = items_by_req_idx.get(req_idx)
+                if matched is None:
+                    fallback_indices.append(req_idx)
+                    continue
+                resp_idx, sim_item = matched
+                sim_log = logistics_by_index.get(resp_idx)
+                if sim_log is None:
+                    fallback_indices.append(req_idx)
+                    continue
+                pickup_slas = self._filter_pickup_slas(sim_log, session)
+                quote_obj, price = self._build_quote_from_sim_entry(
+                    cand,
+                    session,
+                    data,
+                    sim_item,
+                    pickup_slas,
+                    quantity=quantity,
+                    scraped_date=scraped_date,
+                    include_cart_wholesale=(len(chunk) == 1 or not unscoped_cart_wholesale),
+                )
+                if (
+                    unscoped_cart_wholesale
+                    and quote_obj.in_stock
+                    and quote_obj.wholesale_price is None
+                ):
+                    fallback_indices.append(req_idx)
+                    continue
+                results[req_idx] = quote_obj
+                if (
+                    quote_obj.in_stock
+                    and price is not None
+                    and quote_obj.wholesale_price is None
+                    and quantity == 1
+                ):
+                    probe_tasks.append((req_idx, cand, sim_item, price))
+
+            if fallback_indices:
+                fb_quotes = await asyncio.gather(
+                    *(_quote_single_bounded(chunk[idx]) for idx in fallback_indices)
+                )
+                for idx, fb_quote in zip(fallback_indices, fb_quotes):
+                    results[idx] = fb_quote
+
+            if probe_tasks:
+                async def _probe_one(
+                    req_idx: int,
+                    cand: CatalogCandidate,
+                    sim_item: dict[str, Any],
+                    base_price: float,
+                ) -> tuple[int, float | None, int | None]:
+                    async with single_sem:
+                        wp, wq = await self._probe_wholesale_tier(
+                            cand, session, sim_item, base_price
+                        )
+                        return req_idx, wp, wq
+
+                probed = await asyncio.gather(
+                    *(_probe_one(idx, cand, sim_item, base_p) for idx, cand, sim_item, base_p in probe_tasks)
+                )
+                for req_idx, wp, wq in probed:
+                    existing = results[req_idx]
+                    if (
+                        existing is not None
+                        and existing.price is not None
+                        and wp is not None
+                        and wp < existing.price
+                        and wq is not None
+                        and wq >= 2
+                    ):
+                        results[req_idx] = existing.model_copy(
+                            update={"wholesale_price": wp, "wholesale_min_qty": wq}
+                        )
+
+            return [q for q in results if q is not None]
+
+        chunk_results = await asyncio.gather(*(_simulate_chunk(c) for c in chunks))
+        merged: list[PickupQuote] = []
+        for chunk_quotes in chunk_results:
+            merged.extend(chunk_quotes)
+        return merged
 
 
 async def _run_cli(query: str, cep: str, store: str, limit: int) -> int:
@@ -1143,42 +1576,61 @@ async def _run_cli(query: str, cep: str, store: str, limit: int) -> int:
         if store == "all"
         else {store: DEFAULT_VTEX_STORES[store]}
     )
-    for slug, base_url in targets.items():
-        adapter = VtexAdapter(slug, base_url)
-        try:
-            session = await adapter.resolve_pickup_session(cep)
-            branch_label = session.pickup_point_name or session.pickup_point_id
-            print(f"\n[{slug}] CEP={session.cep} Branch={branch_label} ({session.pickup_point_id})")
-            candidates = await adapter.search_catalog(query, session, limit=limit)
-            if not candidates:
-                print("  No catalog candidates found.")
-                continue
-            for candidate in candidates:
-                quote = await adapter.quote_pickup(candidate, session)
-                price_str = f"R$ {quote.price:.2f}" if quote.price is not None else "N/A"
-                unit_str = (
-                    f"R$ {quote.unit_price:.2f}/{quote.unit_type}"
-                    if quote.unit_price is not None and quote.unit_type
-                    else "N/A"
+    limits = httpx.Limits(max_connections=40, max_keepalive_connections=20)
+    async with httpx.AsyncClient(
+        timeout=_DEFAULT_TIMEOUT,
+        headers=_DEFAULT_HEADERS,
+        follow_redirects=True,
+        limits=limits,
+    ) as client:
+
+        async def _probe_store(slug: str, base_url: str) -> list[str]:
+            lines: list[str] = []
+            adapter = VtexAdapter(slug, base_url, client=client)
+            try:
+                session = await adapter.resolve_pickup_session(cep)
+                branch_label = session.pickup_point_name or session.pickup_point_id
+                lines.append(
+                    f"\n[{slug}] CEP={session.cep} Branch={branch_label} ({session.pickup_point_id})"
                 )
-                if quote.in_stock:
-                    est_label = quote.shipping_estimate or ("0bd" if quote.in_store_now else "?")
-                    stock_str = (
-                        f"IN STORE ({est_label})" if quote.in_store_now else f"PICKUP ({est_label})"
+                candidates = await adapter.search_catalog(query, session, limit=limit)
+                if not candidates:
+                    lines.append("  No catalog candidates found.")
+                    return lines
+                quotes = await adapter.quote_pickup_batch(candidates, session)
+                for candidate, quote in zip(candidates, quotes):
+                    price_str = f"R$ {quote.price:.2f}" if quote.price is not None else "N/A"
+                    unit_str = (
+                        f"R$ {quote.unit_price:.2f}/{quote.unit_type}"
+                        if quote.unit_price is not None and quote.unit_type
+                        else "N/A"
                     )
-                else:
-                    stock_str = "OUT OF STOCK"
-                wholesale_str = (
-                    f" | Atacado R$ {quote.wholesale_price:.2f} ({quote.wholesale_min_qty}+)"
-                    if quote.wholesale_price is not None and quote.wholesale_min_qty
-                    else ""
-                )
-                print(
-                    f"  - {candidate.title} | {slug} | {price_str} | {unit_str} | "
-                    f"{stock_str}{wholesale_str} | {candidate.product_url or '-'}"
-                )
-        except StoreAdapterError as exc:
-            print(f"\n[{slug}] ERROR: {exc}")
+                    if quote.in_stock:
+                        est_label = quote.shipping_estimate or ("0bd" if quote.in_store_now else "?")
+                        stock_str = (
+                            f"IN STORE ({est_label})" if quote.in_store_now else f"PICKUP ({est_label})"
+                        )
+                    else:
+                        stock_str = "OUT OF STOCK"
+                    wholesale_str = (
+                        f" | Atacado R$ {quote.wholesale_price:.2f} ({quote.wholesale_min_qty}+)"
+                        if quote.wholesale_price is not None and quote.wholesale_min_qty
+                        else ""
+                    )
+                    lines.append(
+                        f"  - {candidate.title} | {slug} | {price_str} | {unit_str} | "
+                        f"{stock_str}{wholesale_str} | {candidate.product_url or '-'}"
+                    )
+            except StoreAdapterError as exc:
+                lines.append(f"\n[{slug}] ERROR: {exc}")
+            return lines
+
+        all_outputs = await asyncio.gather(
+            *(_probe_store(slug, base_url) for slug, base_url in targets.items())
+        )
+        for store_lines in all_outputs:
+            for line in store_lines:
+                print(line)
     return 0
 
 

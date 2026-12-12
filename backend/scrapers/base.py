@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import math
 import re
-from typing import Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field
 
@@ -49,6 +51,11 @@ class StoreSessionConfig(BaseModel):
     pickup_point_name: str | None = None
     pickup_branch_name: str | None = None
     pickup_point_pinned: bool = True
+    branch_address: str | None = None
+    branch_neighborhood: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    maps_url: str | None = None
     seller_id: str = "1"
     sales_channel: str = "1"
     region_id: str | None = None
@@ -57,6 +64,37 @@ class StoreSessionConfig(BaseModel):
 
 
 PickupSession = StoreSessionConfig
+
+
+def normalize_wgs84_coords(
+    latitude: Any, longitude: Any
+) -> tuple[float, float] | None:
+    """Validate and normalize finite non-zero WGS84 (latitude, longitude) coordinates."""
+    if latitude is None or longitude is None:
+        return None
+    if isinstance(latitude, bool) or isinstance(longitude, bool):
+        return None
+    try:
+        lat = float(latitude)
+        lng = float(longitude)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(lat) and math.isfinite(lng)):
+        return None
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+        return None
+    if lat == 0.0 and lng == 0.0:
+        return None
+    return (lat, lng)
+
+
+def build_maps_url(latitude: float | None, longitude: float | None) -> str | None:
+    """Build a Google Maps search URL from finite non-zero WGS84 coordinates."""
+    coords = normalize_wgs84_coords(latitude, longitude)
+    if coords is None:
+        return None
+    lat, lng = coords
+    return f"https://www.google.com/maps/search/?api=1&query={lat},{lng}"
 
 
 class CatalogCandidate(BaseModel):
@@ -230,3 +268,41 @@ class StoreAdapter(Protocol):
     async def quote_pickup(
         self, candidate: CatalogCandidate, session: StoreSessionConfig, quantity: int = 1
     ) -> PickupQuote: ...
+
+    async def quote_pickup_batch(
+        self,
+        candidates: list[CatalogCandidate],
+        session: StoreSessionConfig,
+        quantity: int = 1,
+    ) -> list[PickupQuote]:
+        """Default fallback quoting candidates concurrently via quote_pickup."""
+        if not candidates:
+            return []
+        sem = asyncio.Semaphore(5)
+
+        async def _quote_one(cand: CatalogCandidate) -> PickupQuote:
+            async with sem:
+                if quantity == 1:
+                    return await self.quote_pickup(cand, session)
+                return await self.quote_pickup(cand, session, quantity=quantity)
+
+        return list(await asyncio.gather(*(_quote_one(cand) for cand in candidates)))
+
+
+async def invoke_quote_pickup_batch(
+    adapter: StoreAdapter,
+    candidates: list[CatalogCandidate],
+    session: StoreSessionConfig,
+    quantity: int = 1,
+) -> list[PickupQuote]:
+    """Call adapter.quote_pickup_batch if defined, else fall back to StoreAdapter.quote_pickup_batch."""
+    if not candidates:
+        return []
+    batch_fn = getattr(adapter, "quote_pickup_batch", None)
+    if callable(batch_fn):
+        if quantity == 1:
+            return await batch_fn(candidates, session)
+        return await batch_fn(candidates, session, quantity=quantity)
+    return await StoreAdapter.quote_pickup_batch(
+        adapter, candidates, session, quantity=quantity
+    )
