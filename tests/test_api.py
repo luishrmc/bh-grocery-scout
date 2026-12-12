@@ -21,7 +21,7 @@ def test_health_endpoint_initializes_db_and_lists_stores(isolated_db_path: Path)
     assert payload["db_path"] == str(isolated_db_path)
     assert isolated_db_path.exists()
     slugs = [store["slug"] for store in payload["stores"]]
-    assert slugs == ["carrefour", "supernosso"]
+    assert slugs == ["carrefour", "supernosso", "atacadao", "apoio"]
 
 
 def test_watchlist_crud_with_sku_links_and_latest_price() -> None:
@@ -445,13 +445,13 @@ def test_search_and_watchlist_pin_endpoints() -> None:
             assert resp.status_code == 200
             data = resp.json()
             assert data["cep"] == "31270110"
-            assert data["total"] == 4
+            assert data["total"] == 8
             assert data["store_errors"] == []
             # in_store_now=True sorted before in_store_now=False
             assert data["results"][0]["in_store_now"] is True
             assert data["results"][0]["unit_price"] == 3.98 or data["results"][0]["shipping_estimate"] == "2h"
-            assert all(r["in_store_now"] for r in data["results"][:2])
-            assert not any(r["in_store_now"] for r in data["results"][2:])
+            assert all(r["in_store_now"] for r in data["results"][:4])
+            assert not any(r["in_store_now"] for r in data["results"][4:])
 
             # in_store_only=true filters out 2bd transfer SKUs
             in_store_resp = client.get(
@@ -460,14 +460,14 @@ def test_search_and_watchlist_pin_endpoints() -> None:
             )
             assert in_store_resp.status_code == 200
             in_store_data = in_store_resp.json()
-            assert in_store_data["total"] == 2
+            assert in_store_data["total"] == 4
             assert all(r["in_store_now"] is True for r in in_store_data["results"])
 
             # Partial store error still returns healthy store results
             partial_resp = client.get("/api/search", params={"q": "arroz fail", "cep": "31270110"})
             assert partial_resp.status_code == 200
             partial_data = partial_resp.json()
-            assert partial_data["total"] == 2
+            assert partial_data["total"] == 6
             assert len(partial_data["store_errors"]) == 1
             assert partial_data["store_errors"][0]["store_slug"] == "supernosso"
 
@@ -871,3 +871,211 @@ def test_cart_simulate_endpoint() -> None:
             client.post("/api/cart/simulate", json={"items": [{"product_id": 99999, "quantity": 1}]}).status_code
             == 404
         )
+
+
+def test_four_store_sessions_search_and_wholesale_split_cart() -> None:
+    """S2-1: 4-store sessions, wholesale search propagation, compare, and split-cart metadata."""
+    from backend.database import local_today
+    from backend.main import get_adapter_factory
+    from backend.scrapers.base import (
+        CatalogCandidate,
+        PickupQuote,
+        StoreSessionConfig,
+    )
+
+    class FourStoreAdapter:
+        def __init__(self, slug: str, base_url: str) -> None:
+            self.slug = slug
+            self.base_url = base_url
+
+        async def resolve_pickup_session(
+            self, cep: str, pickup_point_id: str | None = None
+        ) -> StoreSessionConfig:
+            default_channels = {"carrefour": "2", "apoio": "5"}
+            return StoreSessionConfig(
+                store_slug=self.slug,
+                base_url=self.base_url,
+                cep=cep,
+                pickup_point_id=f"{self.slug}-pp",
+                pickup_branch_name=f"{self.slug.title()} BH",
+                pickup_point_pinned=False,
+                sales_channel=default_channels.get(self.slug, "1"),
+            )
+
+        async def search_catalog(
+            self, query: str, session: StoreSessionConfig, limit: int = 10
+        ) -> list[CatalogCandidate]:
+            return [
+                CatalogCandidate(
+                    sku_id=f"{self.slug}-sku-1",
+                    product_id=f"{self.slug}-p1",
+                    title=f"{query.title()} {self.slug}",
+                    measurement_unit="kg",
+                    unit_multiplier=5.0,
+                    public_url=f"{self.base_url}/{query.replace(' ', '-')}/p",
+                )
+            ][:limit]
+
+        async def quote_pickup(
+            self, candidate: CatalogCandidate, session: StoreSessionConfig, quantity: int = 1
+        ) -> PickupQuote:
+            table = {
+                "carrefour": (25.00, None, None),
+                "supernosso": (26.00, None, None),
+                "atacadao": (24.90, 23.90, 6),
+                "apoio": (25.50, 22.90, 3),
+            }
+            price, ws_price, ws_min = table[self.slug]
+            return PickupQuote(
+                store_slug=self.slug,
+                sku_id=candidate.sku_id,
+                seller_id="1",
+                pickup_point_id=session.pickup_point_id,
+                pickup_branch_name=session.pickup_branch_name,
+                in_stock=True,
+                shipping_estimate="2h",
+                in_store_now=True,
+                price=price,
+                unit_price=round(price / 5.0, 2),
+                unit_type="kg",
+                wholesale_price=ws_price,
+                wholesale_min_qty=ws_min,
+                public_url=candidate.public_url,
+                scraped_date="2026-12-12",
+            )
+
+    app.dependency_overrides[get_adapter_factory] = lambda: (
+        lambda slug, base_url: FourStoreAdapter(slug, base_url)
+    )
+    try:
+        with TestClient(app) as client:
+            apoio_sess = client.put(
+                "/api/stores/sessions/apoio",
+                json={"cep": "31270110"},
+            )
+            assert apoio_sess.status_code == 200
+            assert apoio_sess.json()["sales_channel"] == "5"
+
+            search_all = client.get("/api/search", params={"q": "arroz 5kg"})
+            assert search_all.status_code == 200
+            all_items = search_all.json()["results"]
+            assert {item["store_slug"] for item in all_items} == {
+                "carrefour",
+                "supernosso",
+                "atacadao",
+                "apoio",
+            }
+
+            search_filtered = client.get(
+                "/api/search", params={"q": "arroz 5kg", "stores": "atacadao,apoio"}
+            )
+            assert search_filtered.status_code == 200
+            filtered_by_store = {
+                item["store_slug"]: item for item in search_filtered.json()["results"]
+            }
+            assert set(filtered_by_store) == {"atacadao", "apoio"}
+            assert filtered_by_store["atacadao"]["wholesale_price"] == 23.90
+            assert filtered_by_store["atacadao"]["wholesale_min_qty"] == 6
+            assert filtered_by_store["apoio"]["wholesale_price"] == 22.90
+            assert filtered_by_store["apoio"]["wholesale_min_qty"] == 3
+
+            arroz_id: int | None = None
+            for item in all_items:
+                pin_payload: dict[str, object] = {
+                    "sku": {
+                        "store_slug": item["store_slug"],
+                        "sku_id": item["sku_id"],
+                        "title": item["title"],
+                        "price": item["price"],
+                        "unit_price": item["unit_price"],
+                        "unit_type": item["unit_type"],
+                        "wholesale_price": item["wholesale_price"],
+                        "wholesale_min_qty": item["wholesale_min_qty"],
+                        "in_stock": True,
+                        "shipping_estimate": "2h",
+                        "in_store_now": True,
+                    }
+                }
+                if arroz_id is None:
+                    pin_payload["name"] = "Arroz 5kg"
+                    pin_payload["target_query"] = "arroz 5kg"
+                    pin_payload["unit_type"] = "kg"
+                else:
+                    pin_payload["product_id"] = arroz_id
+                pin_resp = client.post("/api/watchlist/pin", json=pin_payload)
+                assert pin_resp.status_code == 201
+                arroz_id = pin_resp.json()["id"]
+            assert arroz_id is not None
+
+            leite_resp = client.post(
+                "/api/watchlist",
+                json={
+                    "name": "Leite 1L",
+                    "target_query": "leite 1l",
+                    "unit_type": "L",
+                    "sku_links": [
+                        {"store_slug": "carrefour", "sku_id": "c-leite", "title": "Leite 1L"},
+                        {"store_slug": "supernosso", "sku_id": "s-leite", "title": "Leite 1L"},
+                        {"store_slug": "atacadao", "sku_id": "at-leite", "title": "Leite 1L"},
+                        {"store_slug": "apoio", "sku_id": "ap-leite", "title": "Leite 1L"},
+                    ],
+                },
+            )
+            assert leite_resp.status_code == 201
+            leite_id = leite_resp.json()["id"]
+            leite_links = {
+                link["store_slug"]: link["id"] for link in leite_resp.json()["sku_links"]
+            }
+
+            with get_db() as conn:
+                today = local_today()
+                for slug, price in (
+                    ("carrefour", 4.00),
+                    ("supernosso", 4.50),
+                    ("atacadao", 4.80),
+                    ("apoio", 4.90),
+                ):
+                    upsert_price_history(
+                        conn,
+                        sku_link_id=leite_links[slug],
+                        scraped_date=today,
+                        in_stock=True,
+                        price=price,
+                        unit_price=price,
+                        unit_type="L",
+                        shipping_estimate="2h",
+                        in_store_now=True,
+                    )
+
+            compare = client.get("/api/watchlist/compare").json()
+            assert [s["slug"] for s in compare["stores"]] == [
+                "carrefour",
+                "supernosso",
+                "atacadao",
+                "apoio",
+            ]
+
+            sim = client.post(
+                "/api/cart/simulate",
+                json={
+                    "items": [
+                        {"product_id": arroz_id, "quantity": 3},
+                        {"product_id": leite_id, "quantity": 2},
+                    ],
+                    "use_wholesale": True,
+                    "in_store_only": True,
+                },
+            )
+            assert sim.status_code == 200
+            sim_data = sim.json()
+            assert len(sim_data["single_store_options"]) == 4
+            groups = {g["store_slug"]: g for g in sim_data["optimal_split"]["store_groups"]}
+            assert set(groups) == {"apoio", "carrefour"}
+            arroz_line = groups["apoio"]["items"][0]
+            assert arroz_line["wholesale_applied"] is True
+            assert arroz_line["wholesale_price"] == 22.90
+            assert arroz_line["wholesale_min_qty"] == 3
+            assert arroz_line["unit_price_paid"] == 22.90
+            assert arroz_line["line_subtotal"] == 68.70
+    finally:
+        app.dependency_overrides.clear()

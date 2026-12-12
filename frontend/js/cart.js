@@ -226,9 +226,33 @@ export function renderCart() {
           ? "Multi-store split is cheaper than any single store."
           : "Single-store pickup matches or beats splitting.";
 
+    const singleStoreOptions = Array.isArray(sim.single_store_options) ? sim.single_store_options : [];
+    const singleStoreListHtml =
+        singleStoreOptions.length > 0
+            ? `
+                <div class="border-t border-slate-800 pt-2 space-y-1">
+                    <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-400">All Active Stores</div>
+                    <ul class="space-y-1 text-[11px]">
+                        ${singleStoreOptions
+                            .map((opt) => {
+                                const totalItems = opt.available_count + opt.missing_count;
+                                const isBest = bestSingle && opt.store_slug === bestSingle.store_slug;
+                                return `
+                                    <li class="flex items-center justify-between gap-2 ${isBest ? "text-emerald-300 font-medium" : "text-slate-300"}">
+                                        <span class="min-w-0 truncate">${escapeHtml(opt.store_name)} <span class="text-slate-400">(${opt.available_count}/${totalItems})</span></span>
+                                        <span class="tabular-nums shrink-0">${formatBrl(opt.total_price)}</span>
+                                    </li>
+                                `;
+                            })
+                            .join("")}
+                    </ul>
+                </div>
+            `
+            : "";
+
     const singleStoreHtml = bestSingle
         ? `
-            <div class="scout-card p-3.5 space-y-2">
+            <div class="scout-card min-w-0 p-3.5 space-y-2">
                 <div class="flex items-center justify-between gap-2">
                     <span class="text-xs font-semibold uppercase tracking-wider text-slate-400">Best Single-Store</span>
                     <span class="scout-badge ${bestSingle.complete_coverage ? "scout-badge-instore" : "scout-badge-transfer"}">
@@ -236,13 +260,14 @@ export function renderCart() {
                     </span>
                 </div>
                 <div class="flex items-baseline justify-between gap-2">
-                    <div>
-                        <div class="text-sm font-semibold text-slate-100">${escapeHtml(bestSingle.store_name)}</div>
-                        ${bestSingle.pickup_branch_name ? `<div class="text-[11px] text-slate-400">${escapeHtml(bestSingle.pickup_branch_name)}</div>` : ""}
+                    <div class="min-w-0">
+                        <div class="truncate text-sm font-semibold text-slate-100">${escapeHtml(bestSingle.store_name)}</div>
+                        ${bestSingle.pickup_branch_name ? `<div class="truncate text-[11px] text-slate-400">${escapeHtml(bestSingle.pickup_branch_name)}</div>` : ""}
                     </div>
-                    <div class="tabular-nums text-lg font-bold text-slate-50">${formatBrl(bestSingle.total_price)}</div>
+                    <div class="tabular-nums shrink-0 text-lg font-bold text-slate-50">${formatBrl(bestSingle.total_price)}</div>
                 </div>
                 ${renderMissingList(bestSingle.missing_items)}
+                ${singleStoreListHtml}
             </div>
         `
         : "";
@@ -250,22 +275,26 @@ export function renderCart() {
     const splitGroupsHtml = (split.store_groups || [])
         .map(
             (group) => `
-            <div class="rounded-md border border-slate-800 bg-slate-900/70 p-2.5 space-y-1.5">
-                <div class="flex items-center justify-between text-xs">
-                    <span class="font-semibold text-emerald-300">${escapeHtml(group.store_name)}</span>
-                    <span class="tabular-nums font-bold text-slate-100">${formatBrl(group.store_subtotal)}</span>
+            <div class="min-w-0 rounded-md border border-slate-800 bg-slate-900/70 p-2.5 space-y-1.5">
+                <div class="flex items-center justify-between gap-2 text-xs">
+                    <span class="min-w-0 truncate font-semibold text-emerald-300">${escapeHtml(group.store_name)}</span>
+                    <span class="tabular-nums shrink-0 font-bold text-slate-100">${formatBrl(group.store_subtotal)}</span>
                 </div>
-                ${group.pickup_branch_name ? `<div class="text-[11px] text-slate-400">${escapeHtml(group.pickup_branch_name)}</div>` : ""}
+                ${group.pickup_branch_name ? `<div class="truncate text-[11px] text-slate-400">${escapeHtml(group.pickup_branch_name)}</div>` : ""}
                 <ul class="space-y-1 text-[11px] text-slate-300">
                     ${(group.items || [])
-                        .map(
-                            (line) => `
-                        <li class="flex items-center justify-between gap-2">
-                            <span class="truncate">${Number(line.quantity)}x ${escapeHtml(line.product_name)}${line.wholesale_applied ? ' <span class="text-sky-300">(wholesale)</span>' : ""}</span>
-                            <span class="tabular-nums shrink-0 text-slate-200">${formatBrl(line.line_subtotal)}</span>
-                        </li>
-                    `
-                        )
+                        .map((line) => {
+                            const wholesaleBadge = line.wholesale_applied
+                                ? `<span class="scout-badge scout-badge-wholesale tabular-nums shrink-0">Bulk ${line.wholesale_min_qty ? `${Number(line.wholesale_min_qty)}+ ` : ""}${formatBrl(line.unit_price_paid)}</span>`
+                                : "";
+                            return `
+                                <li class="flex items-center justify-between gap-2">
+                                    <span class="min-w-0 flex-1 truncate">${Number(line.quantity)}x ${escapeHtml(line.product_name)}</span>
+                                    ${wholesaleBadge}
+                                    <span class="tabular-nums shrink-0 text-slate-200">${formatBrl(line.line_subtotal)}</span>
+                                </li>
+                            `;
+                        })
                         .join("")}
                 </ul>
             </div>
@@ -274,7 +303,7 @@ export function renderCart() {
         .join("");
 
     const splitHtml = `
-        <div class="scout-card p-3.5 space-y-2.5 ${sim.recommend_split ? "scout-offer-best" : ""}">
+        <div class="scout-card min-w-0 p-3.5 space-y-2.5 ${sim.recommend_split ? "scout-offer-best" : ""}">
             <div class="flex items-center justify-between gap-2">
                 <span class="text-xs font-semibold uppercase tracking-wider text-emerald-400">Optimal Split-Cart</span>
                 <span class="scout-badge scout-badge-instore">${split.store_count} store(s) · ${split.covered_count} item(s)</span>

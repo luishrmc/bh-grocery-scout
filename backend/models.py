@@ -347,6 +347,8 @@ class CartLineAssignment(BaseModel):
     unit_price_paid: float
     line_subtotal: float
     wholesale_applied: bool = False
+    wholesale_price: float | None = None
+    wholesale_min_qty: int | None = None
     shipping_estimate: str | None = None
     in_store_now: bool = False
 
@@ -442,6 +444,8 @@ def _build_cart_assignment(
         unit_price_paid=round(unit_paid, 2),
         line_subtotal=round(unit_paid * quantity, 2),
         wholesale_applied=apply_wholesale,
+        wholesale_price=float(wholesale_price) if wholesale_price is not None else None,
+        wholesale_min_qty=int(wholesale_min_qty) if wholesale_min_qty is not None else None,
         shipping_estimate=offer.get("shipping_estimate"),
         in_store_now=bool(offer.get("in_store_now")),
     )

@@ -1,31 +1,31 @@
 {
-  "iteration_id": "iter-2026-12-12-07",
-  "base_commit": "05fa00a7b787d8f9b685b3a5cdd79f7ef405eb3e",
-  "goal": "Scraper shelf-estimate (in_store_now) + multi-pack unit-price fix, and Phase 1C (S1C-1, S1C-2, S1C-3) search/pin/compare/history/split-cart API and zero-build frontend dashboard on 127.0.0.1:8001",
+  "iteration_id": "iter-2026-12-12-08",
+  "base_commit": "320db969f91bdcecda26259850267299501e7d7e",
+  "goal": "Add .vscode/ config from habit-tracking, pull S2-1 (Atacadao + Apoio Mineiro + wholesale tiers) ahead of Docker (S1D-1), and verify dynamic multi-store frontend on 127.0.0.1:8001",
   "status": "completed",
   "checkpoints": {
     "planner-architect-agent": {
-      "iteration_id": "iter-2026-12-12-07",
+      "iteration_id": "iter-2026-12-12-08",
       "status": "completed",
-      "summary": "Scoped iter-2026-12-12-07 contract written to utils/plan/current-iteration.md for shelf-estimate (in_store_now), multi-pack unit-price fix, and Phase 1C (S1C-1..S1C-3) backend + frontend."
+      "summary": "Reordered milestones.md (S2-1 before S1D-1), updated STATUS.md, and wrote iter-2026-12-12-08 contract in utils/plan/current-iteration.md."
     },
     "backend-agent": {
-      "iteration_id": "iter-2026-12-12-07",
+      "iteration_id": "iter-2026-12-12-08",
       "status": "completed",
-      "summary": "Implemented shipping_estimate/in_store_now shelf detection, extract_pack_units multipack unit-price fix, and Phase 1C routes (/api/search, /api/watchlist/pin, /api/watchlist/compare, /api/products/{id}/history, /api/cart/simulate, StaticFiles), plus CEP session reset hardening."
+      "summary": "Integrated atacadao and apoio in database.py and VtexAdapter (VTEX_STORE_PRESETS + _simulate_pickup_order_form + S2-1 wholesale_price/wholesale_min_qty extraction); 57 passed offline, 4 passed live."
     },
     "frontend-agent": {
-      "iteration_id": "iter-2026-12-12-07",
+      "iteration_id": "iter-2026-12-12-08",
       "status": "completed",
-      "summary": "Built zero-build Phase 1C frontend (index.html, styles.css, js/{api,state,search,dashboard,charts,cart}.js) passing design_audit_gate.py and tests/test_frontend.py."
+      "summary": "Updated index.html, styles.css, and js/{search,dashboard,cart}.js for dynamic N-store rendering, wholesale badges, and overflow containment; design_audit_gate.py exit 0, 5 passed."
     },
     "test-runner-agent": {
-      "iteration_id": "iter-2026-12-12-07",
+      "iteration_id": "iter-2026-12-12-08",
       "status": "completed",
-      "summary": "Verified offline suite (.venv/bin/pytest -v: 48 passed, 2 deselected), design_audit_gate.py (exit 0), and memory_check.py (exit 0)."
+      "summary": "Verified offline suite (.venv/bin/pytest -v: 57 passed, 4 deselected), design_audit_gate.py (exit 0), and memory_check.py (exit 0)."
     },
     "critic-agent": {
-      "iteration_id": "iter-2026-12-12-07",
+      "iteration_id": "iter-2026-12-12-08",
       "status": "completed",
       "summary": "Gate 2 review APPROVE (spec_axis=PASS, standards_axis=PASS, veto_reasons=[])."
     }

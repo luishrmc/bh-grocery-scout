@@ -364,7 +364,12 @@ def test_cli_scrape_and_seed_commands(
             slug,
             base_url,
             db_path=isolated_db_path,
-            prices={"carrefour-100": 26.90, "supernosso-100": 24.50},
+            prices={
+                "carrefour-100": 26.90,
+                "supernosso-100": 24.50,
+                "atacadao-100": 23.90,
+                "apoio-100": 24.20,
+            },
         )
 
     monkeypatch.setattr(sched_mod, "_default_adapter_factory", factory)
@@ -381,5 +386,79 @@ def test_cli_scrape_and_seed_commands(
     assert len(watchlist) == 1
     assert watchlist[0]["target_query"] == "arroz 5kg"
     prices = {link["store_slug"]: link["latest_price"]["price"] for link in watchlist[0]["sku_links"]}
-    assert prices == {"carrefour": 26.90, "supernosso": 24.50}
+    assert prices == {
+        "carrefour": 26.90,
+        "supernosso": 24.50,
+        "atacadao": 23.90,
+        "apoio": 24.20,
+    }
+
+
+def test_run_watchlist_scrape_persists_wholesale_tiers(isolated_db_path: Path) -> None:
+    """run_watchlist_scrape commits wholesale_price and wholesale_min_qty for atacadao/apoio."""
+    from backend.scheduler import run_watchlist_scrape
+
+    init_db()
+    with get_db(isolated_db_path) as conn:
+        prod = create_product(conn, name="Arroz 5kg", target_query="arroz 5kg", unit_type="kg")
+        link_sku(conn, product_id=prod["id"], store_slug="atacadao", sku_id="at-100", title="Arroz 5kg")
+        link_sku(conn, product_id=prod["id"], store_slug="apoio", sku_id="ap-100", title="Arroz 5kg")
+
+    class WholesaleFakeAdapter:
+        def __init__(self, slug: str, base_url: str) -> None:
+            self.slug = slug
+            self.base_url = base_url
+
+        async def resolve_pickup_session(
+            self, cep: str, pickup_point_id: str | None = None
+        ) -> StoreSessionConfig:
+            return StoreSessionConfig(
+                store_slug=self.slug,
+                base_url=self.base_url,
+                cep=cep,
+                pickup_point_id=f"{self.slug}-pp",
+                sales_channel="5" if self.slug == "apoio" else "1",
+            )
+
+        async def search_catalog(
+            self, query: str, session: StoreSessionConfig, limit: int = 10
+        ) -> list[CatalogCandidate]:
+            return []
+
+        async def quote_pickup(
+            self, candidate: CatalogCandidate, session: StoreSessionConfig, quantity: int = 1
+        ) -> PickupQuote:
+            ws_price, ws_min = (23.90, 6) if self.slug == "atacadao" else (22.90, 3)
+            return PickupQuote(
+                store_slug=self.slug,
+                sku_id=candidate.sku_id,
+                seller_id="1",
+                pickup_point_id=session.pickup_point_id,
+                in_stock=True,
+                shipping_estimate="2h",
+                in_store_now=True,
+                price=24.90,
+                unit_price=4.98,
+                unit_type="kg",
+                wholesale_price=ws_price,
+                wholesale_min_qty=ws_min,
+                scraped_date="2026-12-12",
+            )
+
+    summary = asyncio.run(
+        run_watchlist_scrape(
+            adapter_factory=lambda slug, url: WholesaleFakeAdapter(slug, url)
+        )
+    )
+    assert summary["status"] == "ok"
+    assert summary["scraped"] == 2
+    assert summary["in_stock"] == 2
+
+    with get_db(isolated_db_path) as conn:
+        watchlist = list_watchlist(conn)
+    by_slug = {link["store_slug"]: link["latest_price"] for link in watchlist[0]["sku_links"]}
+    assert by_slug["atacadao"]["wholesale_price"] == 23.90
+    assert by_slug["atacadao"]["wholesale_min_qty"] == 6
+    assert by_slug["apoio"]["wholesale_price"] == 22.90
+    assert by_slug["apoio"]["wholesale_min_qty"] == 3
 

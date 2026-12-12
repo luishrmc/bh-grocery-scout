@@ -54,6 +54,14 @@ export function initSearch({ onPinned, showToast }) {
 
     if (pillsEl) {
         pillsEl.addEventListener("click", (event) => {
+            const resetBtn = event.target.closest("button[data-store-reset]");
+            if (resetBtn) {
+                setState((s) => {
+                    s.search.selectedStores = [];
+                });
+                renderStorePills();
+                return;
+            }
             const btn = event.target.closest("button[data-store-slug]");
             if (!btn) return;
             const slug = btn.dataset.storeSlug;
@@ -130,12 +138,19 @@ export function renderStorePills() {
     const { stores, search } = getState();
     const selected = new Set(search.selectedStores);
 
-    pillsEl.innerHTML = stores
+    const resetPill =
+        selected.size > 0
+            ? '<button type="button" class="scout-pill" data-store-reset="true" aria-pressed="false">All Stores</button>'
+            : "";
+
+    const storePills = stores
         .map((store) => {
             const active = selected.has(store.slug);
             return `<button type="button" class="scout-pill" data-store-slug="${escapeHtml(store.slug)}" aria-pressed="${active ? "true" : "false"}">${escapeHtml(store.name)}</button>`;
         })
         .join("");
+
+    pillsEl.innerHTML = `${resetPill}${storePills}`;
 }
 
 export async function runSearch(query) {
@@ -251,18 +266,18 @@ export function renderSearchResults() {
 
             const wholesaleHtml =
                 item.wholesale_price !== null && item.wholesale_min_qty
-                    ? `<div class="text-[11px] text-sky-300 tabular-nums">Wholesale: ${formatBrl(item.wholesale_price)} (${Number(item.wholesale_min_qty)}+ un)</div>`
+                    ? `<div><span class="scout-badge scout-badge-wholesale tabular-nums">Bulk ${Number(item.wholesale_min_qty)}+ ${formatBrl(item.wholesale_price)}</span></div>`
                     : "";
 
             return `
-                <article data-search-card class="scout-card flex flex-col justify-between gap-3 p-3.5">
-                    <div class="space-y-2">
+                <article data-search-card class="scout-card min-w-0 flex flex-col justify-between gap-3 p-3.5">
+                    <div class="min-w-0 space-y-2">
                         <div class="flex items-start justify-between gap-2">
                             <span class="text-xs font-semibold uppercase tracking-wide text-emerald-400">${escapeHtml(item.store_name)}</span>
                             ${renderShelfBadge(item)}
                         </div>
                         <div class="text-sm leading-snug">${titleHtml}</div>
-                        <div class="text-[11px] text-slate-400">
+                        <div class="min-w-0 truncate text-[11px] text-slate-400" title="${escapeHtml(item.pickup_branch_name ? `${item.pickup_branch_name} · SKU ${item.sku_id}` : `SKU ${item.sku_id}`)}">
                             ${item.pickup_branch_name ? `Pickup: ${escapeHtml(item.pickup_branch_name)} · ` : ""}SKU ${escapeHtml(item.sku_id)}
                         </div>
                     </div>

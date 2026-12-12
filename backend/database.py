@@ -17,7 +17,10 @@ _SAO_PAULO_TZ = ZoneInfo("America/Sao_Paulo")
 _DEFAULT_STORES: tuple[tuple[str, str, str, str], ...] = (
     ("carrefour", "Carrefour", "https://carrefourbrfood.vtexcommercestable.com.br", "vtex"),
     ("supernosso", "Supernosso", "https://www.supernosso.com", "vtex"),
+    ("atacadao", "Atacadão", "https://www.atacadao.com.br", "vtex"),
+    ("apoio", "Apoio Mineiro", "https://www.apoioentrega.com", "vtex"),
 )
+DEFAULT_STORES = _DEFAULT_STORES
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS stores (

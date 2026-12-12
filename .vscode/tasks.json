@@ -1,0 +1,125 @@
+{
+  "version": "2.0.0",
+  "inputs": [
+    {
+      "id": "openDashboardBrowser",
+      "type": "command",
+      "command": "simpleBrowser.show",
+      "args": ["http://127.0.0.1:8001"]
+    },
+    {
+      "id": "openDocsBrowser",
+      "type": "command",
+      "command": "simpleBrowser.show",
+      "args": ["http://127.0.0.1:8001/docs"]
+    }
+  ],
+  "tasks": [
+    {
+      "label": "Scout: Start Dev Server (Uvicorn 8001)",
+      "type": "shell",
+      "command": "${workspaceFolder}/.venv/bin/uvicorn",
+      "args": [
+        "backend.main:app",
+        "--reload",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8001"
+      ],
+      "isBackground": true,
+      "problemMatcher": {
+        "owner": "uvicorn",
+        "pattern": {
+          "regexp": "^(.*)$"
+        },
+        "background": {
+          "activeOnStart": true,
+          "beginsPattern": "Will watch for changes|Started reloader process",
+          "endsPattern": "Uvicorn running on http://127\\.0\\.0\\.1:8001"
+        }
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      },
+      "group": "build"
+    },
+    {
+      "label": "Scout: Open Dashboard in VS Code",
+      "type": "shell",
+      "command": "echo",
+      "args": ["Opening http://127.0.0.1:8001 in VS Code Simple Browser... (${input:openDashboardBrowser})"],
+      "presentation": {
+        "reveal": "never"
+      }
+    },
+    {
+      "label": "Scout: Start Server & Preview",
+      "dependsOn": [
+        "Scout: Start Dev Server (Uvicorn 8001)",
+        "Scout: Open Dashboard in VS Code"
+      ],
+      "dependsOrder": "sequence",
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      }
+    },
+    {
+      "label": "Scout: Open API Docs (Swagger)",
+      "type": "shell",
+      "command": "echo",
+      "args": ["Opening http://127.0.0.1:8001/docs in VS Code Simple Browser... (${input:openDocsBrowser})"],
+      "presentation": {
+        "reveal": "never"
+      }
+    },
+    {
+      "label": "Scout: Run Pytest Suite (Offline)",
+      "type": "shell",
+      "command": "${workspaceFolder}/.venv/bin/pytest",
+      "args": ["-v"],
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared",
+        "clear": true
+      },
+      "group": {
+        "kind": "test",
+        "isDefault": true
+      }
+    },
+    {
+      "label": "Scout: Run Watchlist Scrape",
+      "type": "shell",
+      "command": "${workspaceFolder}/.venv/bin/python",
+      "args": ["-m", "backend.cli", "scrape"],
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared"
+      }
+    },
+    {
+      "label": "Scout: Probe Arroz 5kg (CEP 31270110)",
+      "type": "shell",
+      "command": "${workspaceFolder}/.venv/bin/python",
+      "args": ["-m", "backend.scrapers.vtex", "--cep", "31270110", "--store", "all", "arroz 5kg"],
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared"
+      }
+    },
+    {
+      "label": "Scout: Pre-Flight Memory & Harness Audit",
+      "type": "shell",
+      "command": "bash",
+      "args": ["${workspaceFolder}/.agents/hooks/pre_task_audit.sh"],
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared"
+      }
+    }
+  ]
+}

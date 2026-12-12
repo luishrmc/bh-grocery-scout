@@ -1192,10 +1192,12 @@ def test_normalize_unit_price_multipack_variants_and_no_false_positives() -> Non
     [
         ("carrefour", "https://carrefourbrfood.vtexcommercestable.com.br"),
         ("supernosso", "https://www.supernosso.com"),
+        ("atacadao", "https://www.atacadao.com.br"),
+        ("apoio", "https://www.apoioentrega.com"),
     ],
 )
 def test_vtex_live_probe_cep_31270110_arroz_5kg(store_slug: str, base_url: str) -> None:
-    """Manual live probe against Carrefour and Supernosso Click & Collect for CEP 31270110."""
+    """Manual live probe against all 4 VTEX Click & Collect stores for CEP 31270110."""
 
     async def run() -> None:
         adapter = VtexAdapter(store_slug, base_url)
@@ -1210,5 +1212,494 @@ def test_vtex_live_probe_cep_31270110_arroz_5kg(store_slug: str, base_url: str) 
         for quote in in_stock_quotes:
             assert quote.price is not None and quote.price > 0
             assert len(quote.scraped_date) == 10
+
+    asyncio.run(run())
+
+
+def test_vtex_store_presets_and_cli_choices() -> None:
+    import subprocess
+    import sys
+
+    from backend.scrapers.vtex import (
+        _DEFAULT_SALES_CHANNEL,
+        DEFAULT_VTEX_STORES,
+        VTEX_STORE_PRESETS,
+    )
+
+    assert set(DEFAULT_VTEX_STORES) == {"carrefour", "supernosso", "atacadao", "apoio"}
+    assert set(VTEX_STORE_PRESETS) == {"carrefour", "supernosso", "atacadao", "apoio"}
+    assert _DEFAULT_SALES_CHANNEL == {"carrefour": "2", "apoio": "5"}
+    assert VTEX_STORE_PRESETS["atacadao"].probe_wholesale is True
+    assert VTEX_STORE_PRESETS["atacadao"].allow_unregioned_is_fallback is False
+    assert VTEX_STORE_PRESETS["atacadao"].allow_catalog_fallback is False
+    assert VTEX_STORE_PRESETS["apoio"].sales_channel == "5"
+    assert VTEX_STORE_PRESETS["apoio"].probe_wholesale is True
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "backend.scrapers.vtex", "--help"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    for slug in ("all", "carrefour", "supernosso", "atacadao", "apoio"):
+        assert slug in proc.stdout
+
+
+def test_vtex_atacadao_regions_no_unregioned_fallback_and_wholesale_probe() -> None:
+    seen_is_params: list[dict[str, str]] = []
+    seen_sim_quantities: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/checkout/pub/pickup-points":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "distance": 1.2,
+                            "pickupPoint": {
+                                "id": "atacadaobr720_autoservico_pampulha",
+                                "friendlyName": "Pampulha",
+                            },
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/checkout/pub/regions":
+            return httpx.Response(200, json=[{"id": "U1cjdjI"}])
+        if request.url.path == "/api/io/_v/api/intelligent-search/product_search/trade-policy/1":
+            params = dict(request.url.params)
+            seen_is_params.append(params)
+            assert "regionId" in params and params["regionId"] == "U1cjdjI"
+            return httpx.Response(
+                200,
+                json={
+                    "products": [
+                        {
+                            "productId": "p13743",
+                            "productName": "Arroz Tipo 1 5kg",
+                            "link": "/arroz-tipo-1-5kg/p",
+                            "items": [
+                                {
+                                    "itemId": "13743",
+                                    "nameComplete": "Arroz Tipo 1 5kg",
+                                    "sellers": [{"sellerId": "atacadaobr180", "sellerDefault": True}],
+                                }
+                            ],
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/checkout/pub/orderForms/simulation":
+            body = json.loads(request.content.decode("utf-8"))
+            sku_id = body["items"][0]["id"]
+            qty = int(body["items"][0]["quantity"])
+            seen_sim_quantities.append(qty)
+            if sku_id == "13743":
+                unit_cents = 2390 if qty >= 6 else 2490
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "id": "13743",
+                                "availability": "available",
+                                "sellingPrice": unit_cents,
+                                "price": unit_cents,
+                                "listPrice": 2690,
+                                "priceDefinition": {
+                                    "reason": "priceTable" if qty >= 6 else "priceTable",
+                                },
+                            }
+                        ],
+                        "logisticsInfo": [
+                            {
+                                "slas": [
+                                    {
+                                        "id": "atacadaobr180_autoservico_contagem_br_40",
+                                        "deliveryChannel": "pickup-in-point",
+                                        "pickupPointId": "atacadaobr180_autoservico_contagem_br_40",
+                                        "price": 0,
+                                        "shippingEstimate": "2h",
+                                        "pickupStoreInfo": {
+                                            "friendlyName": "Contagem BR 40",
+                                        },
+                                    }
+                                ]
+                            }
+                        ],
+                    },
+                )
+            if sku_id == "no-wholesale":
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "id": "no-wholesale",
+                                "availability": "available",
+                                "sellingPrice": 1500,
+                                "price": 1500,
+                                "priceDefinition": {"reason": None},
+                            }
+                        ],
+                        "logisticsInfo": [
+                            {
+                                "slas": [
+                                    {
+                                        "id": "atacadaobr180_autoservico_contagem_br_40",
+                                        "deliveryChannel": "pickup-in-point",
+                                        "pickupPointId": "atacadaobr180_autoservico_contagem_br_40",
+                                        "price": 0,
+                                        "shippingEstimate": "2h",
+                                    }
+                                ]
+                            }
+                        ],
+                    },
+                )
+        return httpx.Response(404)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = VtexAdapter("atacadao", "https://www.atacadao.com.br", client=client)
+            session = await adapter.resolve_pickup_session("31270110")
+            assert session.sales_channel == "1"
+            assert session.region_id == "U1cjdjI"
+            assert session.pickup_point_pinned is False
+
+            candidates = await adapter.search_catalog("arroz 5kg", session, limit=5)
+            assert len(candidates) == 1
+            assert candidates[0].seller_id == "atacadaobr180"
+            # Should NOT perform un-regioned fallback even when len(candidates) < 3
+            assert all(p.get("regionId") == "U1cjdjI" for p in seen_is_params)
+
+            quote = await adapter.quote_pickup(candidates[0], session)
+            assert quote.in_stock is True
+            assert quote.price == 24.90
+            assert quote.wholesale_price == 23.90
+            assert quote.wholesale_min_qty == 6
+            assert quote.pickup_point_id == "atacadaobr180_autoservico_contagem_br_40"
+            assert quote.pickup_branch_name == "Contagem BR 40"
+            assert quote.in_store_now is True
+            # Verify breakpoints 3, 6, 12 and intermediate 4, 5 were probed
+            assert 1 in seen_sim_quantities
+            assert {3, 6, 12, 4, 5} <= set(seen_sim_quantities)
+
+            # SKU with priceDefinition.reason == None skips extra probes
+            seen_sim_quantities.clear()
+            no_ws_quote = await adapter.quote_pickup(
+                CatalogCandidate(
+                    sku_id="no-wholesale",
+                    product_id="p-no",
+                    title="Sal 1kg",
+                    seller_id="atacadaobr180",
+                ),
+                session,
+            )
+            assert no_ws_quote.price == 15.0
+            assert no_ws_quote.wholesale_price is None
+            assert no_ws_quote.wholesale_min_qty is None
+            assert seen_sim_quantities == [1]
+
+    asyncio.run(run())
+
+
+def test_vtex_apoio_sales_channel_5_catalog_hint_and_teaser_filtering() -> None:
+    seen_paths: list[str] = []
+    seen_sim_quantities: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(str(request.url))
+        if request.url.path == "/api/checkout/pub/pickup-points":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "distance": 2.1,
+                            "pickupPoint": {
+                                "id": "1_523",
+                                "friendlyName": "Retirar na Loja 523 (523)",
+                            },
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/catalog_system/pub/products/search/":
+            assert "%20" in str(request.url)
+            assert request.url.params.get("sc") == "5"
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "productId": "p-apoio-1",
+                        "productName": "Arroz Prato Fino 5kg",
+                        "link": "https://www.apoioentrega.com/arroz-prato-fino-5kg/p",
+                        "Quantidade para atacado": ["3"],
+                        "items": [
+                            {
+                                "itemId": "5001",
+                                "nameComplete": "Arroz Prato Fino 5kg",
+                                "sellers": [
+                                    {
+                                        "sellerId": "1",
+                                        "sellerDefault": True,
+                                        "commertialOffer": {
+                                            "PromotionTeasers": [
+                                                {
+                                                    "Name": "Nosso Pay",
+                                                    "conditions": {
+                                                        "minimumQuantity": 0,
+                                                        "parameters": [
+                                                            {"name": "PaymentMethodId", "value": "201"}
+                                                        ],
+                                                    },
+                                                }
+                                            ]
+                                        },
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            )
+        if request.url.path == "/api/checkout/pub/orderForms/simulation":
+            assert request.url.params.get("sc") == "5"
+            body = json.loads(request.content.decode("utf-8"))
+            qty = int(body["items"][0]["quantity"])
+            seen_sim_quantities.append(qty)
+            unit_cents = 1849 if qty >= 3 else 1899
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "5001",
+                            "availability": "available",
+                            "sellingPrice": unit_cents,
+                            "price": unit_cents,
+                            "priceDefinition": {
+                                "reason": "priceTable" if qty >= 3 else "priceTable",
+                            },
+                        }
+                    ],
+                    "logisticsInfo": [
+                        {
+                            "slas": [
+                                {
+                                    "id": "Retirar na Loja 523 (523)",
+                                    "deliveryChannel": "pickup-in-point",
+                                    "pickupPointId": "1_523",
+                                    "price": 0,
+                                    "shippingEstimate": "6h",
+                                }
+                            ]
+                        }
+                    ],
+                    "ratesAndBenefitsData": {
+                        "teaser": [
+                            {
+                                "name": "Nosso Pay 5%",
+                                "conditions": {
+                                    "minimumQuantity": 0,
+                                    "parameters": [{"name": "PaymentMethodId", "value": "201"}],
+                                },
+                                "effects": {
+                                    "parameters": [{"name": "PercentualDiscount", "value": "5.0"}]
+                                },
+                            }
+                        ]
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = VtexAdapter("apoio", "https://www.apoioentrega.com", client=client)
+            session = await adapter.resolve_pickup_session("31270110")
+            assert session.sales_channel == "5"
+            assert session.pickup_point_id == "1_523"
+
+            candidates = await adapter.search_catalog("arroz 5kg", session, limit=5)
+            assert len(candidates) == 1
+            assert candidates[0].wholesale_min_qty == 3
+
+            quote = await adapter.quote_pickup(candidates[0], session)
+            assert quote.in_stock is True
+            assert quote.price == 18.99
+            assert quote.wholesale_price == 18.49
+            assert quote.wholesale_min_qty == 3
+            assert quote.in_store_now is True
+            # Hinted single probe: only qty=1 and qty=3 simulated
+            assert seen_sim_quantities == [1, 3]
+
+    asyncio.run(run())
+
+
+def test_vtex_passive_wholesale_extraction_and_probe_resilience() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path != "/api/checkout/pub/orderForms/simulation":
+            return httpx.Response(404)
+        body = json.loads(request.content.decode("utf-8"))
+        sku_id = body["items"][0]["id"]
+        qty = int(body["items"][0]["quantity"])
+        if sku_id == "passive-teaser":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "passive-teaser",
+                            "availability": "available",
+                            "sellingPrice": 2000,
+                            "price": 2000,
+                        }
+                    ],
+                    "logisticsInfo": [
+                        {
+                            "slas": [
+                                {
+                                    "id": "pp-1",
+                                    "deliveryChannel": "pickup-in-point",
+                                    "pickupPointId": "pp-1",
+                                    "price": 0,
+                                    "shippingEstimate": "2h",
+                                }
+                            ]
+                        }
+                    ],
+                    "ratesAndBenefitsData": {
+                        "teaser": [
+                            {
+                                "name": "Leve 3 pague menos",
+                                "conditions": {"minimumQuantity": 3, "parameters": []},
+                                "effects": {
+                                    "parameters": [{"name": "PercentualDiscount", "value": "10.0"}]
+                                },
+                            }
+                        ]
+                    },
+                },
+            )
+        if sku_id == "passive-table":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "passive-table",
+                            "availability": "available",
+                            "sellingPrice": 1000,
+                            "price": 1000,
+                            "priceTables": [{"minQuantity": 6, "value": 850}],
+                        }
+                    ],
+                    "logisticsInfo": [
+                        {
+                            "slas": [
+                                {
+                                    "id": "pp-1",
+                                    "deliveryChannel": "pickup-in-point",
+                                    "pickupPointId": "pp-1",
+                                    "price": 0,
+                                    "shippingEstimate": "2h",
+                                }
+                            ]
+                        }
+                    ],
+                },
+            )
+        if sku_id == "probe-error":
+            if qty > 1:
+                return httpx.Response(500)
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "probe-error",
+                            "availability": "available",
+                            "sellingPrice": 2500,
+                            "price": 2500,
+                        }
+                    ],
+                    "logisticsInfo": [
+                        {
+                            "slas": [
+                                {
+                                    "id": "pp-1",
+                                    "deliveryChannel": "pickup-in-point",
+                                    "pickupPointId": "pp-1",
+                                    "price": 0,
+                                    "shippingEstimate": "2h",
+                                }
+                            ]
+                        }
+                    ],
+                },
+            )
+        if sku_id == "oos-sku":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "oos-sku",
+                            "availability": "withoutStock",
+                            "sellingPrice": 2000,
+                            "price": 2000,
+                            "priceTables": [{"minQuantity": 3, "value": 1800}],
+                        }
+                    ],
+                    "logisticsInfo": [{"slas": []}],
+                },
+            )
+        return httpx.Response(404)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = VtexAdapter("atacadao", "https://www.atacadao.com.br", client=client)
+            session = StoreSessionConfig(
+                store_slug="atacadao",
+                base_url="https://www.atacadao.com.br",
+                cep="31270110",
+                pickup_point_id="pp-1",
+            )
+
+            q_teaser = await adapter.quote_pickup(
+                CatalogCandidate(sku_id="passive-teaser", product_id="p1", title="Cafe 500g"),
+                session,
+            )
+            assert q_teaser.wholesale_price == 18.0
+            assert q_teaser.wholesale_min_qty == 3
+
+            q_table = await adapter.quote_pickup(
+                CatalogCandidate(sku_id="passive-table", product_id="p2", title="Leite 1L"),
+                session,
+            )
+            assert q_table.wholesale_price == 8.5
+            assert q_table.wholesale_min_qty == 6
+
+            q_err = await adapter.quote_pickup(
+                CatalogCandidate(
+                    sku_id="probe-error", product_id="p3", title="Azeite 500ml", wholesale_min_qty=3
+                ),
+                session,
+            )
+            assert q_err.in_stock is True
+            assert q_err.price == 25.0
+            assert q_err.wholesale_price is None
+            assert q_err.wholesale_min_qty is None
+
+            q_oos = await adapter.quote_pickup(
+                CatalogCandidate(sku_id="oos-sku", product_id="p4", title="Acucar 1kg"),
+                session,
+            )
+            assert q_oos.in_stock is False
+            assert q_oos.wholesale_price is None
+            assert q_oos.wholesale_min_qty is None
 
     asyncio.run(run())

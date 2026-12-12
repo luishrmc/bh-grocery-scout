@@ -72,6 +72,7 @@ class CatalogCandidate(BaseModel):
     image_url: str | None = None
     product_url: str | None = None
     public_url: str | None = None
+    wholesale_min_qty: int | None = None
 
 
 class UnitNorm(BaseModel):

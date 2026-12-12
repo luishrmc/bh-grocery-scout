@@ -41,8 +41,29 @@ def test_init_db_sets_pragmas_and_seeds_stores(isolated_db_path: Path) -> None:
         assert bt == 5000
 
         stores = list_stores(conn)
-        slugs = {s["slug"] for s in stores}
-        assert {"carrefour", "supernosso"} <= slugs
+        by_slug = {s["slug"]: s for s in stores}
+        assert set(by_slug) == {"carrefour", "supernosso", "atacadao", "apoio"}
+        assert by_slug["atacadao"]["base_url"] == "https://www.atacadao.com.br"
+        assert by_slug["apoio"]["base_url"] == "https://www.apoioentrega.com"
+
+
+def test_init_db_idempotently_seeds_new_stores_on_existing_db(isolated_db_path: Path) -> None:
+    init_db()
+    with get_db() as conn:
+        # Simulate a legacy 2-store database with an existing product
+        conn.execute("DELETE FROM stores WHERE slug IN ('atacadao', 'apoio')")
+        product = create_product(conn, name="Arroz 5kg", target_query="arroz 5kg", unit_type="kg")
+        legacy_ids = {s["slug"]: s["id"] for s in list_stores(conn)}
+        assert set(legacy_ids) == {"carrefour", "supernosso"}
+
+    init_db()
+    with get_db() as conn:
+        stores = {s["slug"]: s for s in list_stores(conn)}
+        assert set(stores) == {"carrefour", "supernosso", "atacadao", "apoio"}
+        assert stores["carrefour"]["id"] == legacy_ids["carrefour"]
+        assert stores["supernosso"]["id"] == legacy_ids["supernosso"]
+        products = list_watchlist(conn)
+        assert [p["id"] for p in products] == [product["id"]]
 
 
 def test_foreign_key_enforcement_and_cascade_delete() -> None:

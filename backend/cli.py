@@ -19,7 +19,7 @@ from backend.database import (
 )
 from backend.scheduler import run_watchlist_scrape
 from backend.scrapers.base import CatalogCandidate, StoreAdapter, StoreSessionConfig
-from backend.scrapers.vtex import VtexAdapter
+from backend.scrapers.vtex import DEFAULT_VTEX_STORES, VtexAdapter
 
 AdapterFactory = Callable[[str, str], StoreAdapter]
 
@@ -40,7 +40,7 @@ async def _seed_watchlist(
     """Resolve store sessions, search stores for query, and persist product + SKU links."""
     init_db()
     factory = adapter_factory or _default_adapter_factory
-    target_slugs = store_slugs or ["carrefour", "supernosso"]
+    target_slugs = store_slugs or list(DEFAULT_VTEX_STORES.keys())
 
     with get_db() as conn:
         stores = list_stores(conn)
@@ -134,10 +134,11 @@ def build_parser() -> argparse.ArgumentParser:
     seed_parser.add_argument("--cep", default="31270110", help="BH CEP (default: 31270110).")
     seed_parser.add_argument("--name", default=None, help="Display product name (defaults to query).")
     seed_parser.add_argument("--unit-type", default=None, choices=["kg", "L", "un"])
+    default_stores = ",".join(DEFAULT_VTEX_STORES.keys())
     seed_parser.add_argument(
         "--stores",
-        default="carrefour,supernosso",
-        help="Comma-separated store slugs (default: carrefour,supernosso).",
+        default=default_stores,
+        help=f"Comma-separated store slugs (default: {default_stores}).",
     )
     return parser
 

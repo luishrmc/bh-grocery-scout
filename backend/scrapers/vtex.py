@@ -10,6 +10,7 @@ import os
 import re
 import unicodedata
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -43,27 +44,97 @@ _DEFAULT_HEADERS = {
     "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 
+@dataclass(frozen=True, slots=True)
+class VtexStorePreset:
+    """Table-driven VTEX store configuration."""
+
+    base_url: str
+    public_origin: str | None = None
+    sales_channel: str = "1"
+    use_regions: bool = False
+    use_intelligent_search: bool = False
+    allow_unregioned_is_fallback: bool = True
+    allow_catalog_fallback: bool = True
+    probe_wholesale: bool = False
+
+
+VTEX_STORE_PRESETS: dict[str, VtexStorePreset] = {
+    "carrefour": VtexStorePreset(
+        base_url="https://carrefourbrfood.vtexcommercestable.com.br",
+        public_origin="https://mercado.carrefour.com.br",
+        sales_channel="2",
+        use_regions=True,
+        use_intelligent_search=True,
+        allow_unregioned_is_fallback=True,
+        allow_catalog_fallback=True,
+        probe_wholesale=False,
+    ),
+    "supernosso": VtexStorePreset(
+        base_url="https://www.supernosso.com",
+        public_origin=None,
+        sales_channel="1",
+        use_regions=False,
+        use_intelligent_search=False,
+        allow_unregioned_is_fallback=False,
+        allow_catalog_fallback=True,
+        probe_wholesale=False,
+    ),
+    "atacadao": VtexStorePreset(
+        base_url="https://www.atacadao.com.br",
+        public_origin=None,
+        sales_channel="1",
+        use_regions=True,
+        use_intelligent_search=True,
+        allow_unregioned_is_fallback=False,
+        allow_catalog_fallback=False,
+        probe_wholesale=True,
+    ),
+    "apoio": VtexStorePreset(
+        base_url="https://www.apoioentrega.com",
+        public_origin=None,
+        sales_channel="5",
+        use_regions=False,
+        use_intelligent_search=False,
+        allow_unregioned_is_fallback=False,
+        allow_catalog_fallback=True,
+        probe_wholesale=True,
+    ),
+}
+
 DEFAULT_VTEX_STORES: dict[str, str] = {
-    "carrefour": "https://carrefourbrfood.vtexcommercestable.com.br",
-    "supernosso": "https://www.supernosso.com",
+    slug: preset.base_url for slug, preset in VTEX_STORE_PRESETS.items()
 }
 
 _DEFAULT_SALES_CHANNEL: dict[str, str] = {
-    "carrefour": "2",
+    slug: preset.sales_channel
+    for slug, preset in VTEX_STORE_PRESETS.items()
+    if preset.sales_channel != "1"
 }
 
 _CARREFOUR_FOOD_ORIGIN = "https://carrefourbrfood.vtexcommercestable.com.br"
 _CARREFOUR_PUBLIC_ORIGIN = "https://mercado.carrefour.com.br"
 
 
-def _to_public_url(url: str | None) -> str | None:
+def _to_public_url(
+    url: str | None,
+    base_url: str | None = None,
+    public_origin: str | None = None,
+) -> str | None:
     if not url:
         return None
-    if url.startswith(_CARREFOUR_FOOD_ORIGIN):
-        return _CARREFOUR_PUBLIC_ORIGIN + url[len(_CARREFOUR_FOOD_ORIGIN) :]
-    http_origin = _CARREFOUR_FOOD_ORIGIN.replace("https://", "http://", 1)
+    origin = base_url or _CARREFOUR_FOOD_ORIGIN
+    target_public = (
+        public_origin
+        if public_origin is not None
+        else (_CARREFOUR_PUBLIC_ORIGIN if origin == _CARREFOUR_FOOD_ORIGIN else None)
+    )
+    if not target_public:
+        return url
+    if url.startswith(origin):
+        return target_public + url[len(origin) :]
+    http_origin = origin.replace("https://", "http://", 1)
     if url.startswith(http_origin):
-        return _CARREFOUR_PUBLIC_ORIGIN + url[len(http_origin) :]
+        return target_public + url[len(http_origin) :]
     return url
 
 
@@ -249,6 +320,189 @@ def _sla_sort_key(sla: dict[str, Any]) -> tuple[float, int]:
     return (_sla_price(sla), 0 if is_in_store_estimate(sla.get("shippingEstimate")) else 1)
 
 
+def _parse_min_qty(value: Any) -> int | None:
+    if isinstance(value, list):
+        for item in value:
+            parsed = _parse_min_qty(item)
+            if parsed is not None:
+                return parsed
+        return None
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        qty = int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return None
+    return qty if qty >= 2 else None
+
+
+def _has_payment_method_condition(conditions: Any) -> bool:
+    if not isinstance(conditions, dict):
+        return False
+    params = conditions.get("parameters")
+    if not isinstance(params, list):
+        return False
+    for param in params:
+        if not isinstance(param, dict):
+            continue
+        name = str(param.get("name") or "").strip().lower()
+        if name == "paymentmethodid" or "paymentmethod" in name:
+            return True
+    return False
+
+
+def _extract_catalog_wholesale_min_qty(
+    product: dict[str, Any],
+    default_seller: dict[str, Any] | None,
+) -> int | None:
+    direct = _parse_min_qty(product.get("Quantidade para atacado"))
+    if direct is not None:
+        return direct
+
+    properties = product.get("properties")
+    if isinstance(properties, list):
+        for prop in properties:
+            if not isinstance(prop, dict):
+                continue
+            if str(prop.get("name") or "").strip().lower() == "quantidade para atacado":
+                parsed = _parse_min_qty(prop.get("values") or prop.get("value"))
+                if parsed is not None:
+                    return parsed
+
+    if isinstance(default_seller, dict):
+        offer = default_seller.get("commertialOffer")
+        if isinstance(offer, dict):
+            teaser_min: list[int] = []
+            for key in ("PromotionTeasers", "Teasers", "teasers"):
+                teasers = offer.get(key)
+                if not isinstance(teasers, list):
+                    continue
+                for teaser in teasers:
+                    if not isinstance(teaser, dict):
+                        continue
+                    conditions = teaser.get("conditions")
+                    if _has_payment_method_condition(conditions):
+                        continue
+                    if isinstance(conditions, dict):
+                        qty = _parse_min_qty(conditions.get("minimumQuantity"))
+                        if qty is not None:
+                            teaser_min.append(qty)
+            if teaser_min:
+                return min(teaser_min)
+
+    return None
+
+
+def _parse_effect_price(raw_val: Any) -> float | None:
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    try:
+        num = float(str(raw_val).strip().replace(",", "."))
+    except (TypeError, ValueError):
+        return None
+    if num <= 0:
+        return None
+    if isinstance(raw_val, int) or (str(raw_val).strip().isdigit() and num >= 100):
+        return round(num / 100.0, 2)
+    return round(num, 2)
+
+
+def _extract_wholesale_from_simulation(
+    data: dict[str, Any],
+    sim_item: dict[str, Any],
+    base_price: float,
+    quantity: int = 1,
+) -> tuple[float | None, int | None]:
+    candidates: list[tuple[float, int]] = []
+
+    table_sources: list[Any] = [
+        sim_item.get("priceTables"),
+        data.get("priceTables"),
+    ]
+    if isinstance(sim_item.get("priceTable"), list):
+        table_sources.append(sim_item.get("priceTable"))
+
+    for source in table_sources:
+        if not isinstance(source, list):
+            continue
+        for row in source:
+            if not isinstance(row, dict):
+                continue
+            min_qty = _parse_min_qty(
+                row.get("minQuantity") or row.get("minimumQuantity") or row.get("min_qty")
+            )
+            if min_qty is None:
+                continue
+            tier_price = _cents_to_brl(row.get("value") if row.get("value") is not None else row.get("price"))
+            if tier_price is not None and 0 < tier_price < base_price:
+                candidates.append((tier_price, min_qty))
+
+    rates = data.get("ratesAndBenefitsData")
+    if isinstance(rates, dict):
+        for key in ("teaser", "rateAndBenefitsIdentifiers"):
+            teasers = rates.get(key)
+            if not isinstance(teasers, list):
+                continue
+            for teaser in teasers:
+                if not isinstance(teaser, dict):
+                    continue
+                conditions = teaser.get("conditions")
+                if _has_payment_method_condition(conditions):
+                    continue
+                min_qty = (
+                    _parse_min_qty(conditions.get("minimumQuantity"))
+                    if isinstance(conditions, dict)
+                    else None
+                )
+                if min_qty is None:
+                    continue
+                effects = teaser.get("effects")
+                params = effects.get("parameters") if isinstance(effects, dict) else None
+                if not isinstance(params, list):
+                    continue
+                for param in params:
+                    if not isinstance(param, dict):
+                        continue
+                    name = str(param.get("name") or "").strip().lower()
+                    raw_val = param.get("value")
+                    tier_price: float | None = None
+                    if name == "percentualdiscount":
+                        try:
+                            pct = float(str(raw_val).strip().replace(",", "."))
+                        except (TypeError, ValueError):
+                            pct = 0.0
+                        if 0 < pct < 100:
+                            tier_price = round(base_price * (1.0 - pct / 100.0), 2)
+                    elif name == "nominaldiscount":
+                        disc = _parse_effect_price(raw_val)
+                        if disc is not None:
+                            tier_price = round(base_price - disc, 2)
+                    elif name in ("promotionalprice", "fixedprice"):
+                        tier_price = _parse_effect_price(raw_val)
+                    if tier_price is not None and 0 < tier_price < base_price:
+                        candidates.append((tier_price, min_qty))
+
+    if quantity >= 2:
+        price_tags = sim_item.get("priceTags")
+        if isinstance(price_tags, list):
+            for tag in price_tags:
+                if not isinstance(tag, dict):
+                    continue
+                try:
+                    tag_val = float(tag.get("value") or tag.get("rawValue") or 0)
+                except (TypeError, ValueError):
+                    tag_val = 0.0
+                if tag_val < 0:
+                    selling = _cents_to_brl(sim_item.get("sellingPrice"))
+                    if selling is not None and 0 < selling < base_price:
+                        candidates.append((selling, quantity))
+
+    if not candidates:
+        return (None, None)
+    best_price, best_qty = min(candidates, key=lambda item: (item[0], item[1]))
+    return (best_price, best_qty)
+
+
 class VtexAdapter:
     """Async StoreAdapter for VTEX Click & Collect (pickup-in-point) stores."""
 
@@ -274,8 +528,17 @@ class VtexAdapter:
         ) as client:
             yield client
 
-    def _is_carrefour_food(self) -> bool:
-        return self.store_slug == "carrefour" or "carrefourbrfood" in self.base_url
+    def _resolve_preset(self) -> VtexStorePreset:
+        preset = VTEX_STORE_PRESETS.get(self.store_slug)
+        if preset is not None:
+            return preset
+        if "carrefourbrfood" in self.base_url:
+            return VTEX_STORE_PRESETS["carrefour"]
+        return VtexStorePreset(base_url=self.base_url)
+
+    def _to_public_url(self, url: str | None) -> str | None:
+        preset = self._resolve_preset()
+        return _to_public_url(url, base_url=self.base_url, public_origin=preset.public_origin)
 
     def _build_headers(
         self,
@@ -396,11 +659,10 @@ class VtexAdapter:
                     f"{self.store_slug} pickup point missing id for CEP {digits_cep}"
                 )
 
-        sales_channel = _DEFAULT_SALES_CHANNEL.get(
-            self.store_slug, "2" if "carrefourbrfood" in self.base_url else "1"
-        )
+        preset = self._resolve_preset()
+        sales_channel = preset.sales_channel
         region_id: str | None = None
-        if self._is_carrefour_food():
+        if preset.use_regions:
             try:
                 regions = await self._request_json(
                     "GET",
@@ -467,9 +729,10 @@ class VtexAdapter:
                 if _is_category_mismatch(query, str(title), categories):
                     continue
                 seller_id = session.seller_id
+                default_seller: dict[str, Any] | None = None
                 sellers = sku.get("sellers") or []
                 if isinstance(sellers, list) and sellers:
-                    default_seller = next(
+                    candidate_seller = next(
                         (
                             s
                             for s in sellers
@@ -477,8 +740,10 @@ class VtexAdapter:
                         ),
                         sellers[0],
                     )
-                    if isinstance(default_seller, dict) and default_seller.get("sellerId"):
-                        seller_id = str(default_seller["sellerId"])
+                    if isinstance(candidate_seller, dict):
+                        default_seller = candidate_seller
+                        if candidate_seller.get("sellerId"):
+                            seller_id = str(candidate_seller["sellerId"])
 
                 images = sku.get("images") or []
                 image_url = (
@@ -501,7 +766,8 @@ class VtexAdapter:
                     unit_multiplier=unit_multiplier,
                     image_url=image_url,
                     product_url=raw_link,
-                    public_url=_to_public_url(raw_link),
+                    public_url=self._to_public_url(raw_link),
+                    wholesale_min_qty=_extract_catalog_wholesale_min_qty(product, default_seller),
                 )
                 scored_candidates.append(
                     (-_relevance_score(query, candidate.title), len(scored_candidates), candidate)
@@ -549,7 +815,8 @@ class VtexAdapter:
         clean_query = query.strip()
         pack_info = _extract_query_pack(clean_query)
 
-        if self._is_carrefour_food():
+        preset = self._resolve_preset()
+        if preset.use_intelligent_search:
             try:
                 candidates = await self._search_intelligent(
                     clean_query,
@@ -571,7 +838,11 @@ class VtexAdapter:
                         )
                         if regional_base:
                             candidates = _merge_candidates(candidates, regional_base)
-                    if len(candidates) < 3 and session.region_id:
+                    if (
+                        preset.allow_unregioned_is_fallback
+                        and len(candidates) < 3
+                        and session.region_id
+                    ):
                         national_exact = await self._search_intelligent(
                             clean_query,
                             clean_query,
@@ -596,7 +867,11 @@ class VtexAdapter:
                     candidates.sort(key=lambda cand: -_relevance_score(clean_query, cand.title))
                     return candidates[:limit]
             except StoreAdapterError:
+                if not preset.allow_catalog_fallback:
+                    raise
                 pass
+            if not preset.allow_catalog_fallback:
+                return []
 
         encoded_query = quote(clean_query, safe="")
         path = (
@@ -615,10 +890,13 @@ class VtexAdapter:
             )
         return self._parse_catalog_products(query, data, session, limit)
 
-    async def quote_pickup(
-        self, candidate: CatalogCandidate, session: StoreSessionConfig, quantity: int = 1
-    ) -> PickupQuote:
-        """Simulate checkout orderForm strictly for pickup-in-point with zero delivery fallback."""
+    async def _simulate_pickup_order_form(
+        self,
+        candidate: CatalogCandidate,
+        session: StoreSessionConfig,
+        quantity: int,
+    ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+        """Execute VTEX orderForms/simulation and filter SLAs for pickup-in-point."""
         digits_cep = _clean_cep(session.cep)
         payload = {
             "items": [
@@ -643,7 +921,6 @@ class VtexAdapter:
             raise StoreAdapterError(
                 f"{self.store_slug} unexpected simulation payload: {type(data).__name__}"
             )
-
         items = data.get("items") or []
         logistics_info = data.get("logisticsInfo") or []
         sim_item = items[0] if isinstance(items, list) and items and isinstance(items[0], dict) else {}
@@ -655,7 +932,6 @@ class VtexAdapter:
             else {}
         )
         slas = sim_log.get("slas") or []
-
         pickup_slas = [
             sla
             for sla in slas
@@ -672,9 +948,90 @@ class VtexAdapter:
                 pickup_slas = matched_slas
             elif session.pickup_point_pinned:
                 pickup_slas = []
+        return data, sim_item, pickup_slas
+
+    async def _simulate_single_pickup_price(
+        self,
+        candidate: CatalogCandidate,
+        session: StoreSessionConfig,
+        quantity: int,
+    ) -> float | None:
+        _, sim_item, pickup_slas = await self._simulate_pickup_order_form(
+            candidate, session, quantity
+        )
+        if sim_item.get("availability") != "available" or not pickup_slas:
+            return None
+        raw_selling = sim_item.get("sellingPrice")
+        if raw_selling is None:
+            raw_selling = sim_item.get("price")
+        return _cents_to_brl(raw_selling)
+
+    async def _probe_wholesale_tier(
+        self,
+        candidate: CatalogCandidate,
+        session: StoreSessionConfig,
+        sim_item: dict[str, Any],
+        base_price: float,
+    ) -> tuple[float | None, int | None]:
+        preset = self._resolve_preset()
+        try:
+            if candidate.wholesale_min_qty is not None and candidate.wholesale_min_qty >= 2:
+                tier_price = await self._simulate_single_pickup_price(
+                    candidate, session, candidate.wholesale_min_qty
+                )
+                if tier_price is not None and 0 < tier_price < base_price:
+                    return (tier_price, candidate.wholesale_min_qty)
+                return (None, None)
+
+            if not preset.probe_wholesale:
+                return (None, None)
+
+            price_def = sim_item.get("priceDefinition")
+            if isinstance(price_def, dict) and "reason" in price_def and price_def.get("reason") is None:
+                return (None, None)
+
+            breakpoints = (3, 6, 12)
+            bp_prices = await asyncio.gather(
+                *(
+                    self._simulate_single_pickup_price(candidate, session, qty)
+                    for qty in breakpoints
+                )
+            )
+            discounted_bps = [
+                (qty, p)
+                for qty, p in zip(breakpoints, bp_prices)
+                if p is not None and 0 < p < base_price
+            ]
+            if not discounted_bps:
+                return (None, None)
+
+            hi, hi_price = discounted_bps[0]
+            lo = {3: 1, 6: 3, 12: 6}[hi]
+            mid_quantities = list(range(lo + 1, hi))
+            if mid_quantities:
+                mid_prices = await asyncio.gather(
+                    *(
+                        self._simulate_single_pickup_price(candidate, session, qty)
+                        for qty in mid_quantities
+                    )
+                )
+                for qty, p in zip(mid_quantities, mid_prices):
+                    if p is not None and 0 < p < base_price:
+                        return (p, qty)
+            return (hi_price, hi)
+        except StoreAdapterError:
+            return (None, None)
+
+    async def quote_pickup(
+        self, candidate: CatalogCandidate, session: StoreSessionConfig, quantity: int = 1
+    ) -> PickupQuote:
+        """Simulate checkout orderForm strictly for pickup-in-point with zero delivery fallback."""
+        data, sim_item, pickup_slas = await self._simulate_pickup_order_form(
+            candidate, session, quantity
+        )
 
         scraped_date = _today_sao_paulo()
-        public_url = candidate.public_url or _to_public_url(candidate.product_url)
+        public_url = candidate.public_url or self._to_public_url(candidate.product_url)
         availability = sim_item.get("availability")
         if availability != "available" or not pickup_slas:
             return PickupQuote(
@@ -746,6 +1103,18 @@ class VtexAdapter:
             measurement_unit=candidate.measurement_unit,
             unit_multiplier=candidate.unit_multiplier,
         )
+        wholesale_price, wholesale_min_qty = _extract_wholesale_from_simulation(
+            data, sim_item, price, quantity=quantity
+        )
+        if wholesale_price is None and quantity == 1:
+            wholesale_price, wholesale_min_qty = await self._probe_wholesale_tier(
+                candidate, session, sim_item, price
+            )
+        if wholesale_price is not None and (
+            wholesale_price >= price or wholesale_min_qty is None or wholesale_min_qty < 2
+        ):
+            wholesale_price = None
+            wholesale_min_qty = None
 
         return PickupQuote(
             store_slug=self.store_slug,
@@ -761,6 +1130,8 @@ class VtexAdapter:
             list_price=list_price,
             unit_price=unit_norm.unit_price if unit_norm else None,
             unit_type=unit_norm.unit_type if unit_norm else None,
+            wholesale_price=wholesale_price,
+            wholesale_min_qty=wholesale_min_qty,
             public_url=public_url,
             scraped_date=scraped_date,
         )
@@ -797,9 +1168,14 @@ async def _run_cli(query: str, cep: str, store: str, limit: int) -> int:
                     )
                 else:
                     stock_str = "OUT OF STOCK"
+                wholesale_str = (
+                    f" | Atacado R$ {quote.wholesale_price:.2f} ({quote.wholesale_min_qty}+)"
+                    if quote.wholesale_price is not None and quote.wholesale_min_qty
+                    else ""
+                )
                 print(
                     f"  - {candidate.title} | {slug} | {price_str} | {unit_str} | "
-                    f"{stock_str} | {candidate.product_url or '-'}"
+                    f"{stock_str}{wholesale_str} | {candidate.product_url or '-'}"
                 )
         except StoreAdapterError as exc:
             print(f"\n[{slug}] ERROR: {exc}")

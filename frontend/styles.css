@@ -7,6 +7,7 @@
     --scout-accent: #10b981;
     --scout-accent-soft: rgba(16, 185, 129, 0.14);
     --scout-info: #38bdf8;
+    --scout-wholesale: #818cf8;
     --scout-warn: #f59e0b;
     --scout-danger: #f43f5e;
     --scout-text: #f1f5f9;
@@ -37,6 +38,7 @@ body {
     background-color: var(--scout-surface-elevated);
     border: 1px solid var(--scout-border);
     border-radius: 0.75rem;
+    min-width: 0;
 }
 
 .scout-card {
@@ -125,6 +127,12 @@ body {
     border: 1px solid rgba(56, 189, 248, 0.35);
 }
 
+.scout-badge-wholesale {
+    background-color: rgba(129, 140, 248, 0.16);
+    color: #c7d2fe;
+    border: 1px solid rgba(129, 140, 248, 0.4);
+}
+
 .scout-offer-best {
     background: linear-gradient(180deg, rgba(16, 185, 129, 0.11), rgba(16, 185, 129, 0.03));
     box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.38);
@@ -146,6 +154,12 @@ body {
     background-color: var(--scout-accent-soft);
     border-color: var(--scout-accent);
     color: #6ee7b7;
+}
+
+.scout-table-wrap {
+    overflow-x: auto;
+    max-width: 100%;
+    -webkit-overflow-scrolling: touch;
 }
 
 .scout-table th,

@@ -77,6 +77,7 @@ async function refreshCompare({ reSimulateCart = true } = {}) {
         showToast(`Failed to load watchlist comparison: ${err.message}`, "error");
     }
 
+    renderSearchSubtitle();
     renderStorePills();
     renderCompareTable();
     renderSearchResults();
@@ -85,6 +86,16 @@ async function refreshCompare({ reSimulateCart = true } = {}) {
     } else {
         renderCart();
     }
+}
+
+function renderSearchSubtitle() {
+    const subtitle = document.getElementById("search-subtitle");
+    if (!subtitle) return;
+    const { stores, compare } = getState();
+    const activeStores = stores.length > 0 ? stores : compare.stores || [];
+    if (activeStores.length === 0) return;
+    const names = activeStores.map((store) => store.name).join(", ");
+    subtitle.textContent = `Query ${names} pickup-in-point inventory and pin SKUs to your watchlist.`;
 }
 
 function renderSessionBadges() {
@@ -97,9 +108,29 @@ function renderSessionBadges() {
         .map((store) => {
             const sess = sessionBySlug.get(store.slug);
             const branch = sess && sess.pickup_branch_name ? sess.pickup_branch_name : `CEP ${sess ? sess.cep : getState().cep}`;
-            return `<span class="rounded-md border border-slate-700 bg-slate-900/70 px-2.5 py-1 text-slate-300"><strong class="text-slate-100">${escapeHtml(store.name)}:</strong> ${escapeHtml(branch)}</span>`;
+            return `<span class="inline-flex max-w-[210px] items-center gap-1 rounded-md border border-slate-700 bg-slate-900/70 px-2.5 py-1 text-slate-300" title="${escapeHtml(`${store.name}: ${branch}`)}"><strong class="shrink-0 text-slate-100">${escapeHtml(store.name)}:</strong> <span class="truncate">${escapeHtml(branch)}</span></span>`;
         })
         .join("");
+}
+
+function pickBestOffer(current, candidate) {
+    if (!current) return candidate;
+    const candInStock = Boolean(candidate.in_stock);
+    const currInStock = Boolean(current.in_stock);
+    if (candInStock !== currInStock) {
+        return candInStock ? candidate : current;
+    }
+    if (candidate.is_cheapest_offer && !current.is_cheapest_offer) {
+        return candidate;
+    }
+    if (
+        candidate.price !== null &&
+        candidate.price !== undefined &&
+        (current.price === null || current.price === undefined || Number(candidate.price) < Number(current.price))
+    ) {
+        return candidate;
+    }
+    return current;
 }
 
 function renderCompareTable() {
@@ -118,11 +149,11 @@ function renderCompareTable() {
 
     thead.innerHTML = `
         <tr>
-            <th class="py-2.5 pr-4 font-semibold">Product</th>
+            <th class="min-w-[190px] py-2.5 pr-4 font-semibold">Product</th>
             ${columns
-                .map((store) => `<th class="py-2.5 px-3 font-semibold">${escapeHtml(store.name)}</th>`)
+                .map((store) => `<th class="min-w-[165px] py-2.5 px-3 font-semibold">${escapeHtml(store.name)}</th>`)
                 .join("")}
-            <th class="py-2.5 pl-3 text-right font-semibold">Actions</th>
+            <th class="py-2.5 pl-3 text-right font-semibold whitespace-nowrap">Actions</th>
         </tr>
     `;
 
@@ -137,9 +168,8 @@ function renderCompareTable() {
         .map((product) => {
             const offersBySlug = new Map();
             for (const offer of product.offers || []) {
-                if (!offersBySlug.has(offer.store_slug)) {
-                    offersBySlug.set(offer.store_slug, offer);
-                }
+                const best = pickBestOffer(offersBySlug.get(offer.store_slug), offer);
+                offersBySlug.set(offer.store_slug, best);
             }
 
             const storeCells = columns
@@ -213,7 +243,7 @@ function renderOfferCell(offer) {
 
     const wholesaleHtml =
         offer.wholesale_price !== null && offer.wholesale_min_qty
-            ? `<div class="tabular-nums text-[11px] text-sky-300">Wholesale ${formatBrl(offer.wholesale_price)} (${Number(offer.wholesale_min_qty)}+)</div>`
+            ? `<div><span class="scout-badge scout-badge-wholesale tabular-nums">Bulk ${Number(offer.wholesale_min_qty)}+ ${formatBrl(offer.wholesale_price)}</span></div>`
             : "";
 
     const lowBadge = offer.is_30d_low ? '<span class="scout-badge scout-badge-low">30d Low</span>' : "";
@@ -340,11 +370,10 @@ function bindDashboardEvents() {
                 const updates = await Promise.all(
                     stores.map((store) => {
                         const existing = sessionsBySlug.get(store.slug);
-                        const defaultChannel = store.slug === "carrefour" ? "2" : "1";
-                        return updateSession(store.slug, {
-                            cep,
-                            sales_channel: existing?.sales_channel || defaultChannel,
-                        });
+                        const payload = existing?.sales_channel
+                            ? { cep, sales_channel: existing.sales_channel }
+                            : { cep };
+                        return updateSession(store.slug, payload);
                     })
                 );
                 const freshSessions = await getSessions();
@@ -387,6 +416,7 @@ async function bootstrap() {
         const cepInput = document.getElementById("cep-input");
         if (cepInput) cepInput.value = getState().cep;
         renderSessionBadges();
+        renderSearchSubtitle();
     } catch (err) {
         showToast(`Initial status load failed: ${err.message}`, "error");
     }
