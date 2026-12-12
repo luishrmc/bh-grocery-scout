@@ -1,0 +1,48 @@
+{
+  "session-memory-reminder": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./.agents/hooks/session_start.py",
+        "timeout": 5
+      }
+    ]
+  },
+  "pre-tool-safety-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./.agents/hooks/pre_tool_guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "track-code-edits": {
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./.agents/hooks/post_edit_check.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "pytest-stop-gate": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./.agents/hooks/stop_test_gate.py",
+        "timeout": 30
+      }
+    ]
+  }
+}

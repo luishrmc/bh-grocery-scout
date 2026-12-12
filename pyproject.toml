@@ -1,0 +1,12 @@
+[project]
+name = "bh-grocery-scout"
+version = "0.1.0"
+description = "Local-first Belo Horizonte Click & Collect grocery price monitor"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not live'"
+markers = [
+    "live: marks tests that hit live store endpoints (Carrefour, Supernosso, Apoio, Verdemar); run manually with `pytest -m live`",
+]

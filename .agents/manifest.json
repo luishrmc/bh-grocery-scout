@@ -1,0 +1,153 @@
+{
+  "project": "bh-grocery-scout",
+  "version": "0.1.0",
+  "language": "en",
+  "model_profile": "Gemini 4 Hydrogen",
+  "topology": "Planner-Worker-Verifier-Critic (Bounded Dual-Loop)",
+  "paths": {
+    "backend": "backend",
+    "scrapers": "backend/scrapers",
+    "frontend": "frontend",
+    "tests": "tests",
+    "plan": "utils/plan",
+    "memory": "utils/memory",
+    "gates": "out/gates"
+  },
+  "limits": {
+    "max_iterations": 8,
+    "design_max_iterations": 5,
+    "stagnation_cycles": 3,
+    "max_skills_per_invocation": 2,
+    "parallel_dispatch_from_phase": "1C",
+    "handoff_max_lines": 50,
+    "digest_max_lines": 60,
+    "index_max_lines": 40,
+    "known_issues_max_lines": 100
+  },
+  "protected": [
+    "GEMINI.md",
+    ".agents/manifest.json",
+    ".agents/hooks.json"
+  ],
+  "shared_serialized": [
+    "utils/memory/INDEX.md",
+    "utils/memory/decisions.md",
+    "utils/memory/known-issues.md",
+    "utils/memory/iteration-state.json",
+    "utils/plan/STATUS.md",
+    "utils/plan/CHANGELOG.md"
+  ],
+  "agents": [
+    {
+      "name": "orchestrator-agent",
+      "definition": ".agents/agents/orchestrator-agent.md",
+      "role": "Coordinator: task DAG, 3-gate loop control, memory/plan governance (never edits app code)",
+      "model": "Gemini 4 Hydrogen",
+      "thinking_level": "HIGH",
+      "tools_allowed": ["read_file", "write_file", "edit_file", "run_command", "invoke_subagent", "send_message", "update_steps"],
+      "write": [
+        "utils/plan/**",
+        "utils/memory/**"
+      ],
+      "skills": [
+        "kickoff-grill",
+        "gemini-subagent-prompting",
+        "session-resume",
+        "env-handoff",
+        "env-retro",
+        "memory-protocol",
+        "git-branch-lifecycle",
+        "git-commit-stager",
+        "git-safety-guard"
+      ]
+    },
+    {
+      "name": "planner-architect-agent",
+      "definition": ".agents/agents/planner-architect-agent.md",
+      "role": "Requirements stress-tester, API/scraper/UI contract designer, milestone & ADR author",
+      "model": "Gemini 4 Hydrogen",
+      "thinking_level": "HIGH",
+      "tools_allowed": ["read_file", "write_file", "edit_file", "ask_question"],
+      "write": [
+        "utils/plan/**",
+        "utils/memory/decisions.md",
+        "utils/memory/handoff/*"
+      ],
+      "skills": ["kickoff-grill", "arch-design", "shape-tickets", "session-resume", "memory-protocol"]
+    },
+    {
+      "name": "backend-agent",
+      "definition": ".agents/agents/backend-agent.md",
+      "role": "FastAPI routes, SQLite WAL/busy_timeout, APScheduler, VTEX/store scrapers, and backend unit/mocked tests",
+      "model": "Gemini 4 Hydrogen",
+      "thinking_level": "MEDIUM",
+      "tools_allowed": ["read_file", "write_file", "edit_file", "run_command"],
+      "write": [
+        "backend/**",
+        "tests/test_*.py",
+        "tests/conftest.py",
+        "requirements.txt",
+        "pyproject.toml",
+        "utils/memory/modules/backend.md",
+        "utils/memory/modules/scrapers.md",
+        "utils/memory/handoff/*"
+      ],
+      "skills": ["backend-sqlite", "vtex-scraper-protocol", "dev-tdd", "debug-loop", "pytest-verify", "memory-protocol"]
+    },
+    {
+      "name": "frontend-agent",
+      "definition": ".agents/agents/frontend-agent.md",
+      "role": "Zero-build ES modules dashboard, Chart.js 4.4.7 price charts, relative /api/... client",
+      "model": "Gemini 4 Hydrogen",
+      "thinking_level": "MEDIUM",
+      "tools_allowed": ["read_file", "write_file", "edit_file", "run_command"],
+      "write": [
+        "frontend/**",
+        "tests/test_frontend*.py",
+        "utils/memory/modules/frontend.md",
+        "utils/memory/handoff/*"
+      ],
+      "skills": ["frontend-chartjs", "memory-protocol"]
+    },
+    {
+      "name": "ui-design-architect",
+      "definition": ".agents/agents/ui-design-architect.md",
+      "role": "UI/Design System specialist: --scout-* CSS tokens, comparison tables, split-cart UX",
+      "model": "Gemini 4 Hydrogen",
+      "thinking_level": "HIGH",
+      "tools_allowed": ["read_file", "write_file", "edit_file", "run_command"],
+      "write": [
+        "frontend/**",
+        "tests/test_frontend*.py",
+        "utils/memory/modules/frontend.md",
+        "utils/memory/handoff/*"
+      ],
+      "skills": ["design-system-audit", "ui-component-refinement", "frontend-chartjs", "memory-protocol"]
+    },
+    {
+      "name": "test-runner-agent",
+      "definition": ".agents/agents/test-runner-agent.md",
+      "role": "Pytest unit/integration test author and offline verification gate runner",
+      "model": "Gemini 4 Hydrogen",
+      "thinking_level": "MEDIUM",
+      "tools_allowed": ["read_file", "write_file", "edit_file", "run_command"],
+      "write": [
+        "tests/**",
+        "out/**",
+        "utils/memory/modules/tests.md",
+        "utils/memory/handoff/*"
+      ],
+      "skills": ["pytest-verify", "memory-protocol"]
+    },
+    {
+      "name": "critic-agent",
+      "definition": ".agents/agents/critic-agent.md",
+      "role": "Read-only adversarial reviewer enforcing invariants, contracts, and code quality",
+      "model": "Gemini 4 Hydrogen",
+      "thinking_level": "HIGH",
+      "tools_allowed": ["read_file", "run_command"],
+      "write": [],
+      "skills": ["pytest-verify", "vtex-scraper-protocol", "memory-protocol"]
+    }
+  ]
+}
