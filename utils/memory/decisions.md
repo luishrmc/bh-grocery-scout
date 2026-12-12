@@ -19,3 +19,7 @@
 ## ADR-005: Unified `.agents/` Harness & Live-Test Isolation
 - **Context**: Avoid `.gemini/` vs `.agents/` drift and prevent `Stop` / `pre-commit` hooks from firing live HTTP requests at stores.
 - **Decision**: Consolidate all agents, skills, and hooks under `.agents/`, configure `pyproject.toml` with `addopts = "-m 'not live'"`, and require `@pytest.mark.live` on any live store probe.
+
+## ADR-006: `StoreAdapter` Public Seam & `httpx.MockTransport` Injection
+- **Context**: `VtexAdapter` (Carrefour, Supernosso, Apoio Mineiro) and future `VerdemarAdapter` share identical caller needs (session resolution, catalog search, `pickup-in-point` quote, and unit-price normalization) and must be testable offline without monkeypatching private HTTP helpers.
+- **Decision**: Define `StoreAdapter` in `backend/scrapers/base.py` as the sole public async seam returning normalized DTOs (`StoreSessionConfig`, `CatalogCandidate`, `PickupQuote`), inject `httpx.AsyncClient` via constructor for `httpx.MockTransport` offline testing, and encapsulate VTEX `pickup-in-point` parsing and unit-price normalization (`R$/kg`, `R$/L`, `R$/un`) behind the adapter boundary.
