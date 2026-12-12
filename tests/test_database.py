@@ -223,3 +223,180 @@ def test_store_sessions_and_watchlist_helpers() -> None:
         watchlist = list_watchlist(conn)
         assert len(watchlist) == 1
         assert watchlist[0]["sku_links"][0]["latest_price"]["price"] == 19.98
+
+
+def test_migrate_price_history_shelf_presence_and_atomic_upsert(tmp_path) -> None:
+    legacy_db = tmp_path / "legacy.db"
+    conn = sqlite3.connect(str(legacy_db))
+    conn.executescript(
+        """
+        CREATE TABLE stores (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            slug TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            base_url TEXT NOT NULL,
+            adapter_type TEXT NOT NULL
+        );
+        CREATE TABLE store_sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            store_id INTEGER NOT NULL UNIQUE REFERENCES stores(id) ON DELETE CASCADE,
+            cep TEXT NOT NULL,
+            pickup_point_id TEXT,
+            pickup_branch_name TEXT,
+            seller_id TEXT NOT NULL DEFAULT '1',
+            sales_channel TEXT NOT NULL DEFAULT '1',
+            region_id TEXT,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE products (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            target_query TEXT NOT NULL,
+            unit_type TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE sku_links (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+            store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+            sku_id TEXT NOT NULL,
+            seller_id TEXT NOT NULL DEFAULT '1',
+            title TEXT NOT NULL,
+            public_url TEXT,
+            measurement_unit TEXT,
+            unit_multiplier REAL NOT NULL DEFAULT 1.0,
+            UNIQUE(store_id, sku_id)
+        );
+        CREATE TABLE price_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sku_link_id INTEGER NOT NULL REFERENCES sku_links(id) ON DELETE CASCADE,
+            scraped_date TEXT NOT NULL,
+            in_stock INTEGER NOT NULL CHECK (in_stock IN (0, 1)),
+            price REAL,
+            list_price REAL,
+            unit_price REAL,
+            unit_type TEXT,
+            wholesale_price REAL,
+            wholesale_min_qty INTEGER,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE(sku_link_id, scraped_date)
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # init_db must idempotently add shipping_estimate and in_store_now
+    init_db(legacy_db)
+    init_db(legacy_db)
+
+    with get_db(legacy_db) as db:
+        cols = {
+            row["name"]
+            for row in db.execute("PRAGMA table_info(price_history)").fetchall()
+        }
+        assert "shipping_estimate" in cols
+        assert "in_store_now" in cols
+
+        product = create_product(db, name="Arroz 5kg", target_query="arroz 5kg", unit_type="kg")
+        sku = link_sku(
+            db,
+            product_id=product["id"],
+            store_slug="carrefour",
+            sku_id="sku-1",
+            title="Arroz 5kg",
+        )
+        upsert_price_history(
+            db,
+            sku_link_id=sku["id"],
+            scraped_date="2026-12-12",
+            in_stock=True,
+            price=22.0,
+            shipping_estimate="2bd",
+            in_store_now=False,
+        )
+        upsert_price_history(
+            db,
+            sku_link_id=sku["id"],
+            scraped_date="2026-12-12",
+            in_stock=True,
+            price=20.0,
+            shipping_estimate="2h",
+            in_store_now=True,
+        )
+        # Higher price must not overwrite lower price or its shelf status
+        upsert_price_history(
+            db,
+            sku_link_id=sku["id"],
+            scraped_date="2026-12-12",
+            in_stock=True,
+            price=25.0,
+            shipping_estimate="3bd",
+            in_store_now=False,
+        )
+        row = db.execute(
+            "SELECT price, shipping_estimate, in_store_now FROM price_history WHERE sku_link_id = ?",
+            (sku["id"],),
+        ).fetchone()
+        assert row["price"] == 20.0
+        assert row["shipping_estimate"] == "2h"
+        assert row["in_store_now"] == 1
+
+
+def test_get_watchlist_compare_ignores_prices_older_than_window() -> None:
+    from datetime import date, timedelta
+
+    from backend.database import get_watchlist_compare
+
+    init_db()
+    today = date.fromisoformat(local_today())
+    old_date = (today - timedelta(days=45)).isoformat()
+    recent_date = (today - timedelta(days=5)).isoformat()
+    today_str = today.isoformat()
+
+    with get_db() as conn:
+        product = create_product(conn, name="Cafe 500g", target_query="cafe 500g", unit_type="kg")
+        sku = link_sku(
+            conn,
+            product_id=product["id"],
+            store_slug="carrefour",
+            sku_id="cafe-500",
+            title="Cafe 500g",
+        )
+        # 45 days ago was cheaper, must be ignored for 30d window
+        upsert_price_history(
+            conn,
+            sku_link_id=sku["id"],
+            scraped_date=old_date,
+            in_stock=True,
+            price=10.0,
+            unit_price=20.0,
+            unit_type="kg",
+        )
+        upsert_price_history(
+            conn,
+            sku_link_id=sku["id"],
+            scraped_date=recent_date,
+            in_stock=True,
+            price=18.0,
+            unit_price=36.0,
+            unit_type="kg",
+        )
+        upsert_price_history(
+            conn,
+            sku_link_id=sku["id"],
+            scraped_date=today_str,
+            in_stock=True,
+            price=16.0,
+            unit_price=32.0,
+            unit_type="kg",
+            shipping_estimate="2h",
+            in_store_now=True,
+        )
+        compare = get_watchlist_compare(conn, days=30)
+
+    assert len(compare["products"]) == 1
+    offer = compare["products"][0]["offers"][0]
+    assert offer["min_30d_price"] == 16.0
+    assert offer["is_30d_low"] is True
+    assert offer["in_store_now"] is True

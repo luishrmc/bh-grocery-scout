@@ -13,9 +13,25 @@ _MULTIPACK_RE = re.compile(
     r"(?<!\w)(\d+)\s*[xX*]\s*(\d+(?:[.,]\d+)?)\s*(kg|g|ml|l|un|unidades?|ovos?)\b",
     re.IGNORECASE,
 )
-_SINGLE_UNIT_RE = re.compile(
-    r"(?<!\w)(\d+(?:[.,]\d+)?)\s*(kg|g|ml|l|un|unidades?|ovos?)\b",
+_MASS_VOL_RE = re.compile(
+    r"(?<!\w)(\d+(?:[.,]\d+)?)\s*(kg|g|ml|l)\b",
     re.IGNORECASE,
+)
+_SINGLE_UNIT_RE = re.compile(
+    r"(?<!\w)(\d+(?:[.,]\d+)?)\s*(un|unidades?|ovos?)\b",
+    re.IGNORECASE,
+)
+_PACK_COUNT_PATTERNS = (
+    re.compile(
+        r"(?<!\w)(\d+)\s*(?:unidades?|unid\.?|un|pcts?|pacotes?|fardos?|caixas?|cx|latas?|garrafas?|sach[eê]s?|potes?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?<!\w)(?:c\/|com)\s*(\d+)\b", re.IGNORECASE),
+    re.compile(
+        r"(?<!\w)(?:kit|pack|combo|fardo|caixa|cx)\s+(?:c\/\s*|com\s+)?(\d+)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?<!\w)(\d+)(?:[xX*]|\s+[xX*](?!\w))(?!\s*\d)", re.IGNORECASE),
 )
 
 
@@ -75,6 +91,8 @@ class PickupQuote(BaseModel):
     pickup_branch_name: str | None = None
     delivery_channel: Literal["pickup-in-point"] = "pickup-in-point"
     in_stock: bool
+    shipping_estimate: str | None = None
+    in_store_now: bool = False
     price: float | None = None
     list_price: float | None = None
     unit_price: float | None = None
@@ -83,6 +101,14 @@ class PickupQuote(BaseModel):
     wholesale_min_qty: int | None = None
     public_url: str | None = None
     scraped_date: str
+
+
+def is_in_store_estimate(shipping_estimate: str | None) -> bool:
+    """Return True when VTEX shippingEstimate indicates immediate shelf pickup (0bd, *h, or *m)."""
+    est = (shipping_estimate or "").strip().lower()
+    if not est:
+        return False
+    return est == "0bd" or bool(re.fullmatch(r"\d+(?:\.\d+)?[hm]", est))
 
 
 def _to_base_units(quantity: float, raw_unit: str) -> tuple[float, UnitType] | None:
@@ -102,6 +128,71 @@ def _to_base_units(quantity: float, raw_unit: str) -> tuple[float, UnitType] | N
     return None
 
 
+def _extract_detached_pack_count(text: str) -> int | None:
+    """Return the first explicit pack multiplier (>= 1) from remaining title text."""
+    for pattern in _PACK_COUNT_PATTERNS:
+        match = pattern.search(text)
+        if match:
+            try:
+                count = int(match.group(1))
+                if count >= 1:
+                    return count
+            except ValueError:
+                continue
+    return None
+
+
+def extract_pack_units(
+    title: str,
+    measurement_unit: str | None = None,
+    unit_multiplier: float = 1.0,
+) -> tuple[float, UnitType] | None:
+    """Extract total normalized (quantity, unit_type) from title or VTEX unit metadata."""
+    try:
+        multipack_match = _MULTIPACK_RE.search(title)
+        if multipack_match:
+            count = float(multipack_match.group(1))
+            per_unit = float(multipack_match.group(2).replace(",", "."))
+            if count > 0:
+                parsed = _to_base_units(count * per_unit, multipack_match.group(3))
+                if parsed is not None and parsed[0] > 0:
+                    return parsed
+
+        mass_vol_match = _MASS_VOL_RE.search(title)
+        if mass_vol_match:
+            qty = float(mass_vol_match.group(1).replace(",", "."))
+            parsed = _to_base_units(qty, mass_vol_match.group(2))
+            if parsed is not None and parsed[0] > 0:
+                remaining = f"{title[:mass_vol_match.start()]} {title[mass_vol_match.end():]}"
+                pack_count = _extract_detached_pack_count(remaining)
+                total_qty = parsed[0] * pack_count if pack_count is not None else parsed[0]
+                return total_qty, parsed[1]
+
+        single_match = _SINGLE_UNIT_RE.search(title)
+        if single_match:
+            qty = float(single_match.group(1).replace(",", "."))
+            parsed = _to_base_units(qty, single_match.group(2))
+            if parsed is not None and parsed[0] > 0:
+                return parsed
+
+        if measurement_unit and unit_multiplier > 0:
+            parsed = _to_base_units(unit_multiplier, measurement_unit)
+            if parsed is not None and parsed[0] > 0:
+                if parsed[1] in {"kg", "L"}:
+                    pack_count = _extract_detached_pack_count(title)
+                    if pack_count is not None:
+                        return parsed[0] * pack_count, parsed[1]
+                return parsed
+
+        fallback_count = _extract_detached_pack_count(title)
+        if fallback_count is not None:
+            return float(fallback_count), "un"
+    except (ValueError, ZeroDivisionError):
+        return None
+
+    return None
+
+
 def normalize_unit_price(
     price: float | None,
     title: str,
@@ -112,30 +203,15 @@ def normalize_unit_price(
     if price is None or price <= 0:
         return None
 
-    try:
-        multipack_match = _MULTIPACK_RE.search(title)
-        if multipack_match:
-            count = float(multipack_match.group(1))
-            per_unit = float(multipack_match.group(2).replace(",", "."))
-            parsed = _to_base_units(count * per_unit, multipack_match.group(3))
-            if parsed is not None and parsed[0] > 0:
-                return UnitNorm(unit_price=round(price / parsed[0], 2), unit_type=parsed[1])
-
-        single_match = _SINGLE_UNIT_RE.search(title)
-        if single_match:
-            qty = float(single_match.group(1).replace(",", "."))
-            parsed = _to_base_units(qty, single_match.group(2))
-            if parsed is not None and parsed[0] > 0:
-                return UnitNorm(unit_price=round(price / parsed[0], 2), unit_type=parsed[1])
-
-        if measurement_unit and unit_multiplier > 0:
-            parsed = _to_base_units(unit_multiplier, measurement_unit)
-            if parsed is not None and parsed[0] > 0:
-                return UnitNorm(unit_price=round(price / parsed[0], 2), unit_type=parsed[1])
-    except (ValueError, ZeroDivisionError):
+    parsed = extract_pack_units(
+        title,
+        measurement_unit=measurement_unit,
+        unit_multiplier=unit_multiplier,
+    )
+    if parsed is None or parsed[0] <= 0:
         return None
 
-    return None
+    return UnitNorm(unit_price=round(price / parsed[0], 2), unit_type=parsed[1])
 
 
 @runtime_checkable

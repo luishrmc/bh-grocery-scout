@@ -2,33 +2,57 @@
 
 from __future__ import annotations
 
+import asyncio
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Response, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Response, status
+from fastapi.staticfiles import StaticFiles
 
+import backend.scheduler as sched_mod
 from backend.database import (
     create_product,
     delete_product,
     get_db,
     get_db_path,
+    get_product_history,
+    get_watchlist_compare,
     init_db,
     link_sku,
     list_store_sessions,
     list_stores,
     list_watchlist,
+    pin_watchlist_sku,
     upsert_store_session,
 )
 from backend.models import (
+    CartSimulateRequest,
+    CartSimulateResponse,
     HealthResponse,
     ProductCreate,
+    ProductHistoryResponse,
     ProductResponse,
     ScrapeRunResponse,
+    SearchResponse,
+    SearchResultItem,
+    SearchStoreError,
     StoreSessionResponse,
     StoreSessionUpdate,
     StoreSummary,
+    WatchlistCompareResponse,
+    WatchlistPinRequest,
+    simulate_split_cart,
 )
-from backend.scheduler import run_watchlist_scrape, start_scheduler, stop_scheduler
+from backend.scheduler import AdapterFactory, run_watchlist_scrape, start_scheduler, stop_scheduler
+from backend.scrapers.base import StoreAdapterError, StoreSessionConfig
+from backend.scrapers.vtex import _DEFAULT_SALES_CHANNEL
+
+
+def get_adapter_factory() -> AdapterFactory:
+    """FastAPI dependency returning the active store adapter factory."""
+    return sched_mod._default_adapter_factory
 
 
 @asynccontextmanager
@@ -122,19 +146,79 @@ def get_store_sessions() -> list[StoreSessionResponse]:
 @app.put("/api/stores/sessions/{store_slug}", response_model=StoreSessionResponse)
 def put_store_session(store_slug: str, payload: StoreSessionUpdate) -> StoreSessionResponse:
     """Create or update the Click & Collect session configuration for a store."""
+    slug = store_slug.strip()
+    normalized_cep = re.sub(r"\D", "", payload.cep)
+    if len(normalized_cep) != 8:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="CEP must contain 8 digits",
+        )
+    fields = payload.model_fields_set
     with get_db() as conn:
+        existing = {row["store_slug"]: row for row in list_store_sessions(conn)}.get(slug)
+        cep_changed = existing is not None and str(existing["cep"]) != normalized_cep
+        explicit_pickup = "pickup_point_id" in fields
+
+        if "sales_channel" in fields:
+            sales_channel = payload.sales_channel.strip()
+        elif existing is not None and existing.get("sales_channel"):
+            sales_channel = str(existing["sales_channel"])
+        else:
+            sales_channel = _DEFAULT_SALES_CHANNEL.get(slug, "1")
+
+        if "seller_id" in fields:
+            seller_id = payload.seller_id.strip()
+        elif existing is not None and existing.get("seller_id"):
+            seller_id = str(existing["seller_id"])
+        else:
+            seller_id = "1"
+
+        if explicit_pickup:
+            pickup_point_id = payload.pickup_point_id
+        elif cep_changed:
+            pickup_point_id = None
+        else:
+            pickup_point_id = existing.get("pickup_point_id") if existing is not None else None
+
+        pickup_reset = explicit_pickup and payload.pickup_point_id is None
+
+        if "pickup_branch_name" in fields:
+            pickup_branch_name = payload.pickup_branch_name
+        elif cep_changed or pickup_reset:
+            pickup_branch_name = None
+        else:
+            pickup_branch_name = existing.get("pickup_branch_name") if existing is not None else None
+
+        if "region_id" in fields:
+            region_id = payload.region_id
+        elif cep_changed or pickup_reset:
+            region_id = None
+        else:
+            region_id = existing.get("region_id") if existing is not None else None
+
+        cookies = (
+            payload.cookies
+            if "cookies" in fields
+            else (existing.get("cookies") if existing is not None else {})
+        )
+        user_agent = (
+            payload.user_agent
+            if "user_agent" in fields
+            else (existing.get("user_agent") if existing is not None else None)
+        )
+
         try:
             session = upsert_store_session(
                 conn,
-                store_slug=store_slug.strip(),
-                cep=payload.cep.strip(),
-                pickup_point_id=payload.pickup_point_id,
-                pickup_branch_name=payload.pickup_branch_name,
-                seller_id=payload.seller_id.strip(),
-                sales_channel=payload.sales_channel.strip(),
-                region_id=payload.region_id,
-                cookies=payload.cookies,
-                user_agent=payload.user_agent,
+                store_slug=slug,
+                cep=normalized_cep,
+                pickup_point_id=pickup_point_id,
+                pickup_branch_name=pickup_branch_name,
+                seller_id=seller_id,
+                sales_channel=sales_channel,
+                region_id=region_id,
+                cookies=cookies,
+                user_agent=user_agent,
             )
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
@@ -146,3 +230,235 @@ async def trigger_scrape_run(skip_if_locked: bool = False) -> ScrapeRunResponse:
     """Trigger an on-demand watchlist Click & Collect scrape."""
     summary = await run_watchlist_scrape(skip_if_locked=skip_if_locked)
     return ScrapeRunResponse.model_validate(summary)
+
+
+@app.get("/api/search", response_model=SearchResponse)
+async def search_products(
+    q: str = Query(..., min_length=1),
+    cep: str = Query(default="31270110"),
+    stores: str | None = Query(default=None),
+    limit: int = Query(default=10, ge=1, le=30),
+    in_store_only: bool = Query(default=False),
+    adapter_factory: AdapterFactory = Depends(get_adapter_factory),
+) -> SearchResponse:
+    """Concurrently search stores and verify Click & Collect pickup availability."""
+    clean_q = q.strip()
+    if not clean_q:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Query 'q' must not be blank",
+        )
+    normalized_cep = re.sub(r"\D", "", cep)
+    if len(normalized_cep) != 8:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="CEP must contain 8 digits",
+        )
+
+    # 1. Short SQLite read before any await HTTP call (ADR-001).
+    with get_db() as conn:
+        all_stores = list_stores(conn)
+        saved_sessions = {row["store_slug"]: row for row in list_store_sessions(conn)}
+
+    stores_by_slug = {row["slug"]: row for row in all_stores}
+    if stores:
+        requested_slugs = [s.strip() for s in stores.split(",") if s.strip()]
+        unknown = [s for s in requested_slugs if s not in stores_by_slug]
+        if unknown:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Unknown store slug(s): {', '.join(unknown)}",
+            )
+        target_stores = [stores_by_slug[s] for s in requested_slugs]
+    else:
+        target_stores = all_stores
+
+    async def _search_store(
+        store_row: dict,
+    ) -> tuple[list[SearchResultItem], SearchStoreError | None, StoreSessionConfig | None]:
+        slug = str(store_row["slug"])
+        store_name = str(store_row["name"])
+        base_url = str(store_row["base_url"])
+        adapter = adapter_factory(slug, base_url)
+        saved = saved_sessions.get(slug)
+        session_to_persist: StoreSessionConfig | None = None
+
+        try:
+            if saved is None or str(saved["cep"]) != normalized_cep or not saved.get("pickup_point_id"):
+                session = await adapter.resolve_pickup_session(normalized_cep)
+                session_to_persist = session
+            else:
+                session = StoreSessionConfig(
+                    store_slug=slug,
+                    base_url=base_url,
+                    cep=str(saved["cep"]),
+                    pickup_point_id=saved.get("pickup_point_id"),
+                    pickup_point_name=saved.get("pickup_branch_name"),
+                    pickup_branch_name=saved.get("pickup_branch_name"),
+                    pickup_point_pinned=bool(saved.get("pickup_point_id")),
+                    seller_id=str(saved.get("seller_id") or "1"),
+                    sales_channel=str(saved.get("sales_channel") or "1"),
+                    region_id=saved.get("region_id"),
+                    user_agent=saved.get("user_agent"),
+                    cookies=saved.get("cookies") or {},
+                )
+
+            candidates = await adapter.search_catalog(clean_q, session, limit=limit)
+            sem = asyncio.Semaphore(5)
+
+            async def _quote_cand(cand):
+                async with sem:
+                    return cand, await adapter.quote_pickup(cand, session)
+
+            quoted_pairs = await asyncio.gather(*(_quote_cand(c) for c in candidates))
+            if not session.pickup_point_pinned and session.pickup_point_id:
+                session_to_persist = session
+
+            items: list[SearchResultItem] = []
+            for cand, quote in quoted_pairs:
+                items.append(
+                    SearchResultItem(
+                        store_slug=slug,
+                        store_name=store_name,
+                        sku_id=cand.sku_id,
+                        product_id=cand.product_id,
+                        title=cand.title,
+                        brand=cand.brand,
+                        seller_id=quote.seller_id or cand.seller_id,
+                        pickup_point_id=quote.pickup_point_id,
+                        pickup_branch_name=quote.pickup_branch_name,
+                        in_stock=quote.in_stock,
+                        shipping_estimate=quote.shipping_estimate,
+                        in_store_now=quote.in_store_now,
+                        price=quote.price,
+                        list_price=quote.list_price,
+                        unit_price=quote.unit_price,
+                        unit_type=quote.unit_type,
+                        wholesale_price=quote.wholesale_price,
+                        wholesale_min_qty=quote.wholesale_min_qty,
+                        image_url=cand.image_url,
+                        public_url=quote.public_url or cand.public_url,
+                        measurement_unit=cand.measurement_unit,
+                        unit_multiplier=cand.unit_multiplier,
+                        scraped_date=quote.scraped_date,
+                    )
+                )
+            return items, None, session_to_persist
+        except (StoreAdapterError, Exception) as exc:
+            return [], SearchStoreError(store_slug=slug, error=str(exc)), None
+
+    store_outputs = await asyncio.gather(*(_search_store(s) for s in target_stores))
+
+    all_results: list[SearchResultItem] = []
+    store_errors: list[SearchStoreError] = []
+    sessions_to_save: list[StoreSessionConfig] = []
+
+    for items, err, sess in store_outputs:
+        all_results.extend(items)
+        if err is not None:
+            store_errors.append(err)
+        if sess is not None:
+            sessions_to_save.append(sess)
+
+    if sessions_to_save:
+        with get_db() as conn:
+            for sess in sessions_to_save:
+                upsert_store_session(
+                    conn,
+                    store_slug=sess.store_slug,
+                    cep=sess.cep,
+                    pickup_point_id=sess.pickup_point_id,
+                    pickup_branch_name=sess.pickup_branch_name or sess.pickup_point_name,
+                    seller_id=sess.seller_id,
+                    sales_channel=sess.sales_channel,
+                    region_id=sess.region_id,
+                    cookies=sess.cookies,
+                    user_agent=sess.user_agent,
+                )
+
+    if in_store_only:
+        all_results = [r for r in all_results if r.in_stock and r.in_store_now]
+
+    all_results.sort(
+        key=lambda r: (
+            not r.in_stock,
+            not r.in_store_now,
+            r.unit_price is None,
+            r.unit_price if r.unit_price is not None else 0.0,
+            r.price is None,
+            r.price if r.price is not None else 0.0,
+        )
+    )
+
+    return SearchResponse(
+        query=clean_q,
+        cep=normalized_cep,
+        in_store_only=in_store_only,
+        total=len(all_results),
+        results=all_results,
+        store_errors=store_errors,
+    )
+
+
+@app.post(
+    "/api/watchlist/pin",
+    response_model=ProductResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def pin_to_watchlist(payload: WatchlistPinRequest) -> ProductResponse:
+    """Pin a search result SKU to a new or existing watchlist product."""
+    with get_db() as conn:
+        try:
+            product = pin_watchlist_sku(
+                conn,
+                product_id=payload.product_id,
+                name=payload.name,
+                target_query=payload.target_query,
+                unit_type=payload.unit_type,
+                sku_data=payload.sku.model_dump(),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return ProductResponse.model_validate(product)
+
+
+@app.get("/api/watchlist/compare", response_model=WatchlistCompareResponse)
+def get_watchlist_comparison(
+    days: int = Query(default=30, ge=1, le=365),
+) -> WatchlistCompareResponse:
+    """Return watchlist comparison table with 30-day low flags and cheapest-offer highlights."""
+    with get_db() as conn:
+        data = get_watchlist_compare(conn, days=days)
+    return WatchlistCompareResponse.model_validate(data)
+
+
+@app.get("/api/products/{product_id}/history", response_model=ProductHistoryResponse)
+def get_watchlist_product_history(
+    product_id: int,
+    days: int = Query(default=30, ge=1, le=365),
+) -> ProductHistoryResponse:
+    """Return multi-store daily price trend series for a watchlist product."""
+    with get_db() as conn:
+        data = get_product_history(conn, product_id, days=days)
+    if data is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Product {product_id} not found",
+        )
+    return ProductHistoryResponse.model_validate(data)
+
+
+@app.post("/api/cart/simulate", response_model=CartSimulateResponse)
+def simulate_cart(payload: CartSimulateRequest) -> CartSimulateResponse:
+    """Evaluate single-store vs. optimal Click & Collect split-cart pricing."""
+    with get_db() as conn:
+        compare_data = get_watchlist_compare(conn, days=30)
+    try:
+        return simulate_split_cart(compare_data, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+_FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+if _FRONTEND_DIR.is_dir():
+    app.mount("/", StaticFiles(directory=str(_FRONTEND_DIR), html=True), name="frontend")

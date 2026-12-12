@@ -1,9 +1,8 @@
 # Project Status (`bh-grocery-scout`)
 
-- **Active Phase**: **Phase 1B (`S1B-1`..`S1B-4`) Complete** — Ready for **Phase 1C (`S1C-1`..`S1C-3` Live Search, Dashboard & Split-Cart)**
+- **Active Phase**: **Phase 1C (`S1C-1`..`S1C-3`) Complete** — Ready for **Phase 1D (`S1D-1` Docker Packaging on `127.0.0.1:8001`)**
 - **Completed**:
-  - Unified `.agents/` AI harness, `GEMINI.md`, `pyproject.toml` (`-m 'not live'`), vertical tracer-bullet roadmap (`S1A-1`..`S2-2`), and `ADR-006`.
-  - **Phase 1A & `S1B-4` Recall**: `VtexAdapter` verified offline (`36 passed, 2 deselected`) and live (`2 passed, 36 deselected`) for Carrefour (`HIPERMERCADO PAMPULHA`, 9 in-stock 5kg rice SKUs via `regionId` + `count=30` + `trade-policy/2` augmentation + base-token 5kg filtering, `KI-003`) and Supernosso (8 in-stock 5kg rice SKUs).
-  - **Phase 1B (`S1B-1`..`S1B-3`)**: `backend/database.py`, `backend/models.py`, `backend/main.py`, `backend/scheduler.py`, and `backend/cli.py` verified offline.
+  - **Scraper Refinements (`iter-2026-12-12-07`)**: Added `shipping_estimate` + `in_store_now` (`0bd`, `<N>h`, `<N>m`) shelf-presence detection in `PickupQuote`/`price_history`, and fixed multi-pack `normalize_unit_price` (`extract_pack_units`, e.g. `5kg 3 Unidades` -> `15.0 kg` / `R$ 6.60/kg`), verified live on CEP `31270110` (`"arroz 5kg"`).
+  - **Phase 1C (`S1C-1`..`S1C-3`)**: Implemented `GET /api/search`, `POST /api/watchlist/pin`, `GET /api/watchlist/compare`, `GET /api/products/{id}/history`, `POST /api/cart/simulate` (single-store vs. optimal split-cart), `StaticFiles` `/` mount, and zero-build `frontend/` ES modules + `--scout-*` tokens + Chart.js 4.4.7 (`48 passed, 2 deselected` offline; `design_audit_gate.py` exit `0`).
 - **Next Action**:
-  - Proceed to **Phase 1C (`S1C-1`..`S1C-3`)**: Concurrent `/api/search`, `/api/watchlist/pin`, `/api/watchlist/compare`, `/api/products/{id}/history`, `/api/cart/simulate`, and zero-build `frontend/` ES modules + Chart.js 4.4.7.
+  - Proceed to **Phase 1D (`S1D-1`)**: Containerize FastAPI + `frontend/` (`python:3.12-slim`, `/data/grocery.db` persistent volume, `127.0.0.1:8001`).

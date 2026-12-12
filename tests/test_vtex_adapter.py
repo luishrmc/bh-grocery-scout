@@ -16,6 +16,7 @@ from backend.scrapers.base import (
     StoreAdapterError,
     StoreSessionConfig,
     UnitNorm,
+    is_in_store_estimate,
     normalize_unit_price,
 )
 from backend.scrapers.vtex import VtexAdapter
@@ -998,6 +999,191 @@ def test_vtex_carrefour_recall_fallback_filters_pack_sizes_and_augments_brands()
             assert "regionId" not in seen_calls[3]
 
     asyncio.run(run())
+
+
+def test_is_in_store_estimate_and_quote_pickup_shelf_presence() -> None:
+    """Immediate estimates (0bd, *h) mark in_store_now=True and win equal-fee SLA ties."""
+    assert is_in_store_estimate("0bd") is True
+    assert is_in_store_estimate("2h") is True
+    assert is_in_store_estimate("0.5h") is True
+    assert is_in_store_estimate(" 2H ") is True
+    assert is_in_store_estimate("119m") is True
+    assert is_in_store_estimate("60m") is True
+    assert is_in_store_estimate("1bd") is False
+    assert is_in_store_estimate("3bd") is False
+    assert is_in_store_estimate(None) is False
+    assert is_in_store_estimate("") is False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/checkout/pub/orderForms/simulation":
+            body = json.loads(request.content)
+            sku_id = body["items"][0]["id"]
+            if sku_id == "sku-tie":
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [{"id": "sku-tie", "availability": "available", "sellingPrice": 2500}],
+                        "logisticsInfo": [
+                            {
+                                "itemIndex": 0,
+                                "slas": [
+                                    {
+                                        "id": "transfer-sla",
+                                        "deliveryChannel": "pickup-in-point",
+                                        "pickupPointId": "pp-1",
+                                        "price": 0,
+                                        "shippingEstimate": "2bd",
+                                    },
+                                    {
+                                        "id": "shelf-sla",
+                                        "deliveryChannel": "pickup-in-point",
+                                        "pickupPointId": "pp-1",
+                                        "price": 0,
+                                        "shippingEstimate": "2h",
+                                    },
+                                ],
+                            }
+                        ],
+                    },
+                )
+            if sku_id == "sku-0bd":
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [{"id": "sku-0bd", "availability": "available", "sellingPrice": 1990}],
+                        "logisticsInfo": [
+                            {
+                                "itemIndex": 0,
+                                "slas": [
+                                    {
+                                        "id": "shelf-0bd",
+                                        "deliveryChannel": "pickup-in-point",
+                                        "pickupPointId": "pp-1",
+                                        "price": 0,
+                                        "shippingEstimate": "0bd",
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                )
+            if sku_id == "sku-3bd":
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [{"id": "sku-3bd", "availability": "available", "sellingPrice": 1990}],
+                        "logisticsInfo": [
+                            {
+                                "itemIndex": 0,
+                                "slas": [
+                                    {
+                                        "id": "transfer-3bd",
+                                        "deliveryChannel": "pickup-in-point",
+                                        "pickupPointId": "pp-1",
+                                        "price": 0,
+                                        "shippingEstimate": "3bd",
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                )
+            if sku_id == "sku-oos":
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [{"id": "sku-oos", "availability": "withoutStock", "sellingPrice": 1990}],
+                        "logisticsInfo": [
+                            {
+                                "itemIndex": 0,
+                                "slas": [
+                                    {
+                                        "id": "shelf-oos",
+                                        "deliveryChannel": "pickup-in-point",
+                                        "pickupPointId": "pp-1",
+                                        "price": 0,
+                                        "shippingEstimate": "2h",
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                )
+        return httpx.Response(404)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = VtexAdapter("carrefour", "https://carrefour.example", client=client)
+            session = StoreSessionConfig(
+                store_slug="carrefour",
+                base_url="https://carrefour.example",
+                cep="31270110",
+                pickup_point_id="pp-1",
+            )
+            q_tie = await adapter.quote_pickup(
+                CatalogCandidate(sku_id="sku-tie", product_id="p1", title="Arroz 5kg"), session
+            )
+            assert q_tie.in_stock is True
+            assert q_tie.shipping_estimate == "2h"
+            assert q_tie.in_store_now is True
+
+            q_0bd = await adapter.quote_pickup(
+                CatalogCandidate(sku_id="sku-0bd", product_id="p2", title="Feijao 1kg"), session
+            )
+            assert q_0bd.in_stock is True
+            assert q_0bd.shipping_estimate == "0bd"
+            assert q_0bd.in_store_now is True
+
+            q_3bd = await adapter.quote_pickup(
+                CatalogCandidate(sku_id="sku-3bd", product_id="p3", title="Cafe 500g"), session
+            )
+            assert q_3bd.in_stock is True
+            assert q_3bd.shipping_estimate == "3bd"
+            assert q_3bd.in_store_now is False
+
+            q_oos = await adapter.quote_pickup(
+                CatalogCandidate(sku_id="sku-oos", product_id="p4", title="Acucar 1kg"), session
+            )
+            assert q_oos.in_stock is False
+            assert q_oos.shipping_estimate is None
+            assert q_oos.in_store_now is False
+
+    asyncio.run(run())
+
+
+def test_normalize_unit_price_multipack_variants_and_no_false_positives() -> None:
+    """Detached pack counts multiply mass/volume once without false-matching Tipo 1 or 5 Xicaras."""
+    assert normalize_unit_price(75.0, "Kit Arroz Camil 5kg 3 Unidades") == UnitNorm(
+        unit_price=5.0, unit_type="kg"
+    )
+    assert normalize_unit_price(75.0, "Arroz Camil 5kg c/ 3") == UnitNorm(
+        unit_price=5.0, unit_type="kg"
+    )
+    assert normalize_unit_price(75.0, "Kit 3 Arroz Camil 5kg") == UnitNorm(
+        unit_price=5.0, unit_type="kg"
+    )
+    assert normalize_unit_price(75.0, "Kit 3x Arroz Camil 5kg") == UnitNorm(
+        unit_price=5.0, unit_type="kg"
+    )
+    assert normalize_unit_price(75.0, "Kit 3xArroz 5kg") == UnitNorm(
+        unit_price=5.0, unit_type="kg"
+    )
+    assert normalize_unit_price(75.0, "Arroz Camil 5kg 3x") == UnitNorm(
+        unit_price=5.0, unit_type="kg"
+    )
+    assert normalize_unit_price(75.0, "Kit 3 Arroz Camil 5kg 3 Unidades") == UnitNorm(
+        unit_price=5.0, unit_type="kg"
+    )
+    assert normalize_unit_price(42.0, "Cerveja 350ml c/ 12") == UnitNorm(
+        unit_price=10.0, unit_type="L"
+    )
+    assert normalize_unit_price(21.0, "Pack 6x350ml") == UnitNorm(
+        unit_price=10.0, unit_type="L"
+    )
+    assert normalize_unit_price(25.0, "Arroz Tipo 1 Camil 5kg") == UnitNorm(
+        unit_price=5.0, unit_type="kg"
+    )
+    assert normalize_unit_price(150.0, "Panela de Arroz Eletrica 5 Xicaras") is None
 
 
 @pytest.mark.live

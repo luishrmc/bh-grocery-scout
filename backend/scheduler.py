@@ -218,6 +218,8 @@ async def run_watchlist_scrape(
                     sku_link_id=link_id,
                     scraped_date=quote.scraped_date,
                     in_stock=quote.in_stock,
+                    shipping_estimate=quote.shipping_estimate,
+                    in_store_now=quote.in_store_now,
                     price=quote.price,
                     list_price=quote.list_price,
                     unit_price=quote.unit_price,

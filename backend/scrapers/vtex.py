@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from backend.scrapers.base import (
-    _MULTIPACK_RE,
+    _MASS_VOL_RE,
     _SINGLE_UNIT_RE,
     CatalogCandidate,
     PickupQuote,
@@ -27,6 +27,8 @@ from backend.scrapers.base import (
     StoreSessionConfig,
     UnitType,
     _to_base_units,
+    extract_pack_units,
+    is_in_store_estimate,
     normalize_unit_price,
 )
 
@@ -186,7 +188,7 @@ def _relevance_score(query: str, title: str) -> int:
 def _extract_query_pack(query: str) -> tuple[str, tuple[float, UnitType]] | None:
     """Split a query like 'arroz 5kg' into ('arroz', (5.0, 'kg')) when a unit token exists."""
     clean_query = query.strip()
-    match = _SINGLE_UNIT_RE.search(clean_query)
+    match = _MASS_VOL_RE.search(clean_query) or _SINGLE_UNIT_RE.search(clean_query)
     if not match:
         return None
     try:
@@ -206,30 +208,11 @@ def _extract_query_pack(query: str) -> tuple[str, tuple[float, UnitType]] | None
 
 def _candidate_pack_units(candidate: CatalogCandidate) -> tuple[float, UnitType] | None:
     """Extract normalized (quantity, unit_type) from candidate title or VTEX unit metadata."""
-    multipack_match = _MULTIPACK_RE.search(candidate.title)
-    if multipack_match:
-        try:
-            count = float(multipack_match.group(1))
-            per_unit = float(multipack_match.group(2).replace(",", "."))
-            parsed = _to_base_units(count * per_unit, multipack_match.group(3))
-            if parsed is not None:
-                return parsed
-        except ValueError:
-            pass
-
-    single_match = _SINGLE_UNIT_RE.search(candidate.title)
-    if single_match:
-        try:
-            qty = float(single_match.group(1).replace(",", "."))
-            parsed = _to_base_units(qty, single_match.group(2))
-            if parsed is not None:
-                return parsed
-        except ValueError:
-            pass
-
-    if candidate.measurement_unit and candidate.unit_multiplier > 0:
-        return _to_base_units(candidate.unit_multiplier, candidate.measurement_unit)
-    return None
+    return extract_pack_units(
+        candidate.title,
+        measurement_unit=candidate.measurement_unit,
+        unit_multiplier=candidate.unit_multiplier,
+    )
 
 
 def _matches_pack_size(candidate: CatalogCandidate, target_pack: tuple[float, UnitType]) -> bool:
@@ -260,6 +243,10 @@ def _sla_price(sla: dict[str, Any]) -> float:
         return float(raw) if raw is not None else float("inf")
     except (TypeError, ValueError):
         return float("inf")
+
+
+def _sla_sort_key(sla: dict[str, Any]) -> tuple[float, int]:
+    return (_sla_price(sla), 0 if is_in_store_estimate(sla.get("shippingEstimate")) else 1)
 
 
 class VtexAdapter:
@@ -702,7 +689,12 @@ class VtexAdapter:
                 scraped_date=scraped_date,
             )
 
-        selected_sla = min(pickup_slas, key=_sla_price)
+        selected_sla = min(pickup_slas, key=_sla_sort_key)
+        raw_est = selected_sla.get("shippingEstimate")
+        shipping_estimate = (
+            str(raw_est).strip() if raw_est is not None and str(raw_est).strip() else None
+        )
+        in_store_now = is_in_store_estimate(shipping_estimate)
         resolved_pp_id = (
             selected_sla.get("pickupPointId")
             or session.pickup_point_id
@@ -763,6 +755,8 @@ class VtexAdapter:
             pickup_branch_name=branch_name,
             delivery_channel="pickup-in-point",
             in_stock=True,
+            shipping_estimate=shipping_estimate,
+            in_store_now=in_store_now,
             price=price,
             list_price=list_price,
             unit_price=unit_norm.unit_price if unit_norm else None,
@@ -796,7 +790,13 @@ async def _run_cli(query: str, cep: str, store: str, limit: int) -> int:
                     if quote.unit_price is not None and quote.unit_type
                     else "N/A"
                 )
-                stock_str = "IN STOCK" if quote.in_stock else "OUT OF STOCK"
+                if quote.in_stock:
+                    est_label = quote.shipping_estimate or ("0bd" if quote.in_store_now else "?")
+                    stock_str = (
+                        f"IN STORE ({est_label})" if quote.in_store_now else f"PICKUP ({est_label})"
+                    )
+                else:
+                    stock_str = "OUT OF STOCK"
                 print(
                     f"  - {candidate.title} | {slug} | {price_str} | {unit_str} | "
                     f"{stock_str} | {candidate.product_url or '-'}"

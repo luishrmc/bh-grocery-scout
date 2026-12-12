@@ -7,7 +7,7 @@ import os
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -69,6 +69,8 @@ CREATE TABLE IF NOT EXISTS price_history (
     sku_link_id INTEGER NOT NULL REFERENCES sku_links(id) ON DELETE CASCADE,
     scraped_date TEXT NOT NULL,
     in_stock INTEGER NOT NULL CHECK (in_stock IN (0, 1)),
+    shipping_estimate TEXT,
+    in_store_now INTEGER NOT NULL DEFAULT 0 CHECK (in_store_now IN (0, 1)),
     price REAL,
     list_price REAL,
     unit_price REAL,
@@ -130,6 +132,17 @@ def init_db(db_path: Path | str | None = None) -> Path:
     resolved = Path(db_path) if db_path is not None else get_db_path()
     with get_db(resolved) as conn:
         conn.executescript(_SCHEMA_SQL)
+        existing_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(price_history)").fetchall()
+        }
+        if "shipping_estimate" not in existing_cols:
+            conn.execute("ALTER TABLE price_history ADD COLUMN shipping_estimate TEXT")
+        if "in_store_now" not in existing_cols:
+            conn.execute(
+                "ALTER TABLE price_history ADD COLUMN in_store_now INTEGER NOT NULL DEFAULT 0 "
+                "CHECK (in_store_now IN (0, 1))"
+            )
         conn.executemany(
             """
             INSERT OR IGNORE INTO stores (slug, name, base_url, adapter_type)
@@ -321,6 +334,8 @@ def upsert_price_history(
     sku_link_id: int,
     scraped_date: str | None = None,
     in_stock: bool | int,
+    shipping_estimate: str | None = None,
+    in_store_now: bool | int = False,
     price: float | None = None,
     list_price: float | None = None,
     unit_price: float | None = None,
@@ -331,15 +346,19 @@ def upsert_price_history(
     """Atomically upsert daily lowest in-stock price for (sku_link_id, scraped_date)."""
     day = scraped_date or local_today()
     stock_flag = 1 if in_stock else 0
+    in_store_flag = 1 if (in_stock and in_store_now) else 0
+    est_val = shipping_estimate if in_stock else None
     conn.execute(
         """
         INSERT INTO price_history (
-            sku_link_id, scraped_date, in_stock, price, list_price,
-            unit_price, unit_type, wholesale_price, wholesale_min_qty, updated_at
+            sku_link_id, scraped_date, in_stock, shipping_estimate, in_store_now,
+            price, list_price, unit_price, unit_type, wholesale_price, wholesale_min_qty, updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
         ON CONFLICT(sku_link_id, scraped_date) DO UPDATE SET
             in_stock = excluded.in_stock,
+            shipping_estimate = excluded.shipping_estimate,
+            in_store_now = excluded.in_store_now,
             price = excluded.price,
             list_price = excluded.list_price,
             unit_price = excluded.unit_price,
@@ -354,6 +373,8 @@ def upsert_price_history(
             sku_link_id,
             day,
             stock_flag,
+            est_val,
+            in_store_flag,
             price,
             list_price,
             unit_price,
@@ -417,6 +438,355 @@ def list_watchlist(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     for product in products:
         product["sku_links"] = links_by_product.get(int(product["id"]), [])
     return products
+
+
+def get_product_with_links(conn: sqlite3.Connection, product_id: int) -> dict[str, Any] | None:
+    """Return a single watchlist product with linked SKUs and latest price_history quotes."""
+    for product in list_watchlist(conn):
+        if int(product["id"]) == product_id:
+            return product
+    return None
+
+
+def pin_watchlist_sku(
+    conn: sqlite3.Connection,
+    *,
+    product_id: int | None,
+    name: str | None,
+    target_query: str | None,
+    unit_type: str | None,
+    sku_data: dict[str, Any],
+) -> dict[str, Any]:
+    """Pin a store SKU to an existing or newly created product, seeding optional price snapshot."""
+    store_slug = str(sku_data["store_slug"]).strip()
+    sku_id = str(sku_data["sku_id"]).strip()
+    store = get_store_by_slug(conn, store_slug)
+    if store is None:
+        raise ValueError(f"Unknown store slug: {store_slug!r}")
+
+    resolved_product_id: int
+    if product_id is not None:
+        row = conn.execute("SELECT id FROM products WHERE id = ?", (product_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"Product {product_id} not found")
+        resolved_product_id = int(row["id"])
+    else:
+        existing_link = conn.execute(
+            "SELECT product_id FROM sku_links WHERE store_id = ? AND sku_id = ?",
+            (store["id"], sku_id),
+        ).fetchone()
+        if existing_link is not None:
+            resolved_product_id = int(existing_link["product_id"])
+        else:
+            prod_name = (name or str(sku_data["title"])).strip()
+            prod_query = (target_query or name or str(sku_data["title"])).strip()
+            inferred_unit = unit_type or sku_data.get("unit_type")
+            created = create_product(
+                conn,
+                name=prod_name,
+                target_query=prod_query,
+                unit_type=inferred_unit,
+            )
+            resolved_product_id = int(created["id"])
+
+    linked = link_sku(
+        conn,
+        product_id=resolved_product_id,
+        store_slug=store_slug,
+        sku_id=sku_id,
+        title=str(sku_data["title"]).strip(),
+        seller_id=str(sku_data.get("seller_id") or "1").strip(),
+        public_url=sku_data.get("public_url"),
+        measurement_unit=sku_data.get("measurement_unit"),
+        unit_multiplier=float(sku_data.get("unit_multiplier") or 1.0),
+    )
+
+    if sku_data.get("in_stock") is not None:
+        upsert_price_history(
+            conn,
+            sku_link_id=int(linked["id"]),
+            scraped_date=sku_data.get("scraped_date"),
+            in_stock=bool(sku_data["in_stock"]),
+            shipping_estimate=sku_data.get("shipping_estimate"),
+            in_store_now=bool(sku_data.get("in_store_now", False)),
+            price=sku_data.get("price"),
+            list_price=sku_data.get("list_price"),
+            unit_price=sku_data.get("unit_price"),
+            unit_type=sku_data.get("unit_type"),
+            wholesale_price=sku_data.get("wholesale_price"),
+            wholesale_min_qty=sku_data.get("wholesale_min_qty"),
+        )
+
+    product = get_product_with_links(conn, resolved_product_id)
+    assert product is not None
+    return product
+
+
+def get_watchlist_compare(conn: sqlite3.Connection, days: int = 30) -> dict[str, Any]:
+    """Return watchlist products with per-store latest offers and rolling N-day low analytics."""
+    as_of_date = local_today()
+    cutoff = (date.fromisoformat(as_of_date) - timedelta(days=days - 1)).isoformat()
+
+    stores = list_stores(conn)
+    products = [
+        dict(row)
+        for row in conn.execute("SELECT * FROM products ORDER BY id ASC").fetchall()
+    ]
+    if not products:
+        return {
+            "as_of_date": as_of_date,
+            "window_days": days,
+            "stores": stores,
+            "products": [],
+        }
+
+    links = conn.execute(
+        """
+        SELECT
+            sl.*,
+            s.slug AS store_slug,
+            s.name AS store_name,
+            ss.pickup_branch_name AS pickup_branch_name
+        FROM sku_links sl
+        JOIN stores s ON s.id = sl.store_id
+        LEFT JOIN store_sessions ss ON ss.store_id = sl.store_id
+        ORDER BY sl.id ASC
+        """
+    ).fetchall()
+
+    latest_rows = conn.execute(
+        """
+        SELECT ph.*
+        FROM price_history ph
+        INNER JOIN (
+            SELECT sku_link_id, MAX(scraped_date) AS max_date
+            FROM price_history
+            GROUP BY sku_link_id
+        ) latest
+          ON latest.sku_link_id = ph.sku_link_id
+         AND latest.max_date = ph.scraped_date
+        """
+    ).fetchall()
+    latest_by_sku: dict[int, dict[str, Any]] = {
+        int(row["sku_link_id"]): dict(row) for row in latest_rows
+    }
+
+    min_rows = conn.execute(
+        """
+        SELECT
+            sku_link_id,
+            MIN(price) AS min_price,
+            MIN(unit_price) AS min_unit_price
+        FROM price_history
+        WHERE scraped_date >= ?
+          AND in_stock = 1
+          AND price IS NOT NULL
+        GROUP BY sku_link_id
+        """,
+        (cutoff,),
+    ).fetchall()
+    mins_by_sku: dict[int, dict[str, Any]] = {
+        int(row["sku_link_id"]): dict(row) for row in min_rows
+    }
+
+    offers_by_product: dict[int, list[dict[str, Any]]] = {}
+    for link in links:
+        sku_link_id = int(link["id"])
+        latest = latest_by_sku.get(sku_link_id)
+        mins = mins_by_sku.get(sku_link_id) or {}
+        min_30d_price = mins.get("min_price")
+        min_30d_unit_price = mins.get("min_unit_price")
+
+        in_stock = bool(latest and latest["in_stock"])
+        price = latest["price"] if latest is not None else None
+        is_30d_low = bool(
+            in_stock
+            and price is not None
+            and min_30d_price is not None
+            and price <= min_30d_price
+        )
+        delta_pct = (
+            round(((price - min_30d_price) / min_30d_price) * 100.0, 2)
+            if (min_30d_price is not None and min_30d_price > 0 and price is not None)
+            else None
+        )
+
+        offer = {
+            "sku_link_id": sku_link_id,
+            "store_slug": link["store_slug"],
+            "store_name": link["store_name"],
+            "sku_id": link["sku_id"],
+            "title": link["title"],
+            "public_url": link["public_url"],
+            "pickup_branch_name": link["pickup_branch_name"],
+            "latest_scraped_date": latest["scraped_date"] if latest is not None else None,
+            "in_stock": in_stock,
+            "shipping_estimate": latest["shipping_estimate"] if latest is not None else None,
+            "in_store_now": bool(latest["in_store_now"]) if latest is not None else False,
+            "price": price,
+            "list_price": latest["list_price"] if latest is not None else None,
+            "unit_price": latest["unit_price"] if latest is not None else None,
+            "unit_type": latest["unit_type"] if latest is not None else None,
+            "wholesale_price": latest["wholesale_price"] if latest is not None else None,
+            "wholesale_min_qty": latest["wholesale_min_qty"] if latest is not None else None,
+            "min_30d_price": min_30d_price,
+            "min_30d_unit_price": min_30d_unit_price,
+            "is_30d_low": is_30d_low,
+            "delta_from_30d_low_pct": delta_pct,
+            "is_cheapest_offer": False,
+        }
+        offers_by_product.setdefault(int(link["product_id"]), []).append(offer)
+
+    compare_products: list[dict[str, Any]] = []
+    for prod in products:
+        pid = int(prod["id"])
+        offers = offers_by_product.get(pid, [])
+        in_stock_offers = [o for o in offers if o["in_stock"] and o["price"] is not None]
+
+        best_offer: dict[str, Any] | None = None
+        if in_stock_offers:
+            unit_types = {o["unit_type"] for o in in_stock_offers if o["unit_type"] is not None}
+            all_have_unit = (
+                all(o["unit_price"] is not None for o in in_stock_offers)
+                and len(unit_types) == 1
+            )
+            if all_have_unit:
+                min_metric = min(float(o["unit_price"]) for o in in_stock_offers)
+                for o in in_stock_offers:
+                    if o["unit_price"] == min_metric:
+                        o["is_cheapest_offer"] = True
+                        if best_offer is None:
+                            best_offer = o
+            else:
+                min_metric = min(float(o["price"]) for o in in_stock_offers)
+                for o in in_stock_offers:
+                    if o["price"] == min_metric:
+                        o["is_cheapest_offer"] = True
+                        if best_offer is None:
+                            best_offer = o
+
+        window_mins = [
+            float(o["min_30d_price"])
+            for o in offers
+            if o["min_30d_price"] is not None
+        ]
+        product_min_30d = min(window_mins) if window_mins else None
+        best_price = best_offer["price"] if best_offer is not None else None
+        product_is_30d_low = bool(
+            best_price is not None
+            and product_min_30d is not None
+            and best_price <= product_min_30d
+        )
+
+        compare_products.append(
+            {
+                "product_id": pid,
+                "name": prod["name"],
+                "target_query": prod["target_query"],
+                "unit_type": prod["unit_type"],
+                "created_at": prod["created_at"],
+                "best_store_slug": best_offer["store_slug"] if best_offer is not None else None,
+                "best_sku_link_id": best_offer["sku_link_id"] if best_offer is not None else None,
+                "best_price": best_price,
+                "best_unit_price": best_offer["unit_price"] if best_offer is not None else None,
+                "best_unit_type": best_offer["unit_type"] if best_offer is not None else None,
+                "product_min_30d_price": product_min_30d,
+                "product_is_30d_low": product_is_30d_low,
+                "offers": offers,
+            }
+        )
+
+    return {
+        "as_of_date": as_of_date,
+        "window_days": days,
+        "stores": stores,
+        "products": compare_products,
+    }
+
+
+def get_product_history(
+    conn: sqlite3.Connection, product_id: int, days: int = 30
+) -> dict[str, Any] | None:
+    """Return multi-store price history series for a watchlist product over the trailing window."""
+    prod = conn.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
+    if prod is None:
+        return None
+
+    cutoff = (date.fromisoformat(local_today()) - timedelta(days=days - 1)).isoformat()
+    links = conn.execute(
+        """
+        SELECT sl.*, s.slug AS store_slug, s.name AS store_name
+        FROM sku_links sl
+        JOIN stores s ON s.id = sl.store_id
+        WHERE sl.product_id = ?
+        ORDER BY sl.id ASC
+        """,
+        (product_id,),
+    ).fetchall()
+
+    all_dates: set[str] = set()
+    series: list[dict[str, Any]] = []
+    for link in links:
+        sku_link_id = int(link["id"])
+        rows = conn.execute(
+            """
+            SELECT *
+            FROM price_history
+            WHERE sku_link_id = ? AND scraped_date >= ?
+            ORDER BY scraped_date ASC
+            """,
+            (sku_link_id, cutoff),
+        ).fetchall()
+
+        points: list[dict[str, Any]] = []
+        in_stock_prices: list[float] = []
+        in_stock_unit_prices: list[float] = []
+        for row in rows:
+            in_stock = bool(row["in_stock"])
+            price = row["price"] if in_stock else None
+            unit_price = row["unit_price"] if in_stock else None
+            if in_stock and price is not None:
+                in_stock_prices.append(float(price))
+            if in_stock and unit_price is not None:
+                in_stock_unit_prices.append(float(unit_price))
+            all_dates.add(str(row["scraped_date"]))
+            points.append(
+                {
+                    "scraped_date": row["scraped_date"],
+                    "in_stock": in_stock,
+                    "price": price,
+                    "list_price": row["list_price"] if in_stock else None,
+                    "unit_price": unit_price,
+                    "unit_type": row["unit_type"],
+                    "wholesale_price": row["wholesale_price"] if in_stock else None,
+                    "wholesale_min_qty": row["wholesale_min_qty"] if in_stock else None,
+                    "shipping_estimate": row["shipping_estimate"] if in_stock else None,
+                    "in_store_now": bool(row["in_store_now"]) if in_stock else False,
+                }
+            )
+
+        series.append(
+            {
+                "sku_link_id": sku_link_id,
+                "store_slug": link["store_slug"],
+                "store_name": link["store_name"],
+                "sku_id": link["sku_id"],
+                "title": link["title"],
+                "min_price": min(in_stock_prices) if in_stock_prices else None,
+                "min_unit_price": min(in_stock_unit_prices) if in_stock_unit_prices else None,
+                "points": points,
+            }
+        )
+
+    return {
+        "product_id": int(prod["id"]),
+        "name": prod["name"],
+        "target_query": prod["target_query"],
+        "unit_type": prod["unit_type"],
+        "days": days,
+        "dates": sorted(all_dates),
+        "series": series,
+    }
 
 
 def list_active_sku_links(conn: sqlite3.Connection) -> list[dict[str, Any]]:
