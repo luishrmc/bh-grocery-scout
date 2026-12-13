@@ -990,10 +990,13 @@ export function bindDashboardEvents() {
             const lngInput = document.getElementById("home-lng-input");
             const transportInput = document.getElementById("home-transport-cost-input");
 
+            const prevSettings = getState().settings || {};
             const homeAddress = (addrInput?.value || "").trim();
             const homeCep = normalizeCep(homeCepInput?.value || "");
-            const homeLat = Number(latInput?.value);
-            const homeLng = Number(lngInput?.value);
+            const rawLat = String(latInput?.value ?? "").trim();
+            const rawLng = String(lngInput?.value ?? "").trim();
+            const latBlank = rawLat === "";
+            const lngBlank = rawLng === "";
 
             if (!homeAddress) {
                 showToast("Home address is required.", "warn");
@@ -1003,25 +1006,47 @@ export function bindDashboardEvents() {
                 showToast("Home CEP must contain 8 digits.", "warn");
                 return;
             }
-            if (
-                !Number.isFinite(homeLat) ||
-                !Number.isFinite(homeLng) ||
-                homeLat < -90 ||
-                homeLat > 90 ||
-                homeLng < -180 ||
-                homeLng > 180 ||
-                (homeLat === 0 && homeLng === 0)
-            ) {
-                showToast("Enter valid non-zero WGS84 latitude and longitude.", "warn");
+            if (latBlank !== lngBlank) {
+                showToast("Provide both latitude and longitude, or leave both blank to auto-geocode.", "warn");
                 return;
             }
 
+            const addressChanged = homeAddress !== String(prevSettings.home_address || "").trim();
             const settingsPayload = {
                 home_address: homeAddress,
                 cep: homeCep,
-                home_lat: homeLat,
-                home_lng: homeLng,
             };
+
+            if (!latBlank && !lngBlank) {
+                const homeLat = Number(rawLat);
+                const homeLng = Number(rawLng);
+                if (
+                    !Number.isFinite(homeLat) ||
+                    !Number.isFinite(homeLng) ||
+                    homeLat < -90 ||
+                    homeLat > 90 ||
+                    homeLng < -180 ||
+                    homeLng > 180 ||
+                    (homeLat === 0 && homeLng === 0)
+                ) {
+                    showToast("Enter valid non-zero WGS84 latitude and longitude.", "warn");
+                    return;
+                }
+                const prevLat = prevSettings.home_lat;
+                const prevLng = prevSettings.home_lng;
+                const coordsUnmodified =
+                    prevLat !== undefined &&
+                    prevLat !== null &&
+                    prevLng !== undefined &&
+                    prevLng !== null &&
+                    Math.abs(homeLat - Number(prevLat)) < 1e-9 &&
+                    Math.abs(homeLng - Number(prevLng)) < 1e-9;
+
+                if (!(addressChanged && coordsUnmodified)) {
+                    settingsPayload.home_lat = homeLat;
+                    settingsPayload.home_lng = homeLng;
+                }
+            }
             if (transportInput) {
                 const rawTransport = String(transportInput.value ?? "").trim();
                 const transportCost = Number(rawTransport);

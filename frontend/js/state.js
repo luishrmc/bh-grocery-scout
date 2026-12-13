@@ -18,8 +18,8 @@ const state = {
     settings: {
         home_address: "R. Barão de Nepomuceno, 38, Belo Horizonte - MG",
         cep: "31270110",
-        home_lat: -19.8659,
-        home_lng: -43.9721,
+        home_lat: -19.8634,
+        home_lng: -43.9667,
         transport_cost_per_km: 1.2,
     },
     stores: [],

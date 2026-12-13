@@ -1,31 +1,34 @@
 {
-  "iteration_id": "iter-2026-12-12-13",
-  "base_commit": "318f8a14d524e1614ef473c7c37f7bbc91a8b2aa",
-  "goal": "S1C-7 + S1C-8: In-Store Aisle Checklist, Pack-Size Best-Unit-Value Callouts, Pickup/Delivery Fee & Min-Order Rules, and UTF-8 BOM CSV Expense Export",
+  "iteration_id": "iter-2026-12-12-15",
+  "base_commit": "8bb0fb9c7dd5499e857da267924697d7d5f650e4",
+  "goal": "Fix app URL (grocery-scout.localhost:8001), SVG favicon, home geocoding/directions origin, and proximity-pinned Pampulha Click & Collect branches",
   "status": "completed",
   "checkpoints": {
     "planner-architect-agent": {
-      "iteration_id": "iter-2026-12-12-13",
+      "iteration_id": "iter-2026-12-12-15",
       "status": "completed",
-      "summary": "Wrote complete S1C-7 + S1C-8 (iter-2026-12-12-13) vertical-slice contract in utils/plan/current-iteration.md."
+      "plan_file": "utils/plan/current-iteration.md"
     },
     "backend-agent": {
-      "iteration_id": "iter-2026-12-12-13",
+      "iteration_id": "iter-2026-12-12-15",
       "status": "completed",
-      "summary": "Implemented S1C-7 pack-size variance/best-unit-value, S1C-8 store fee rules & transport_cost_per_km Expand-Contract migrations, GET /api/stores, PATCH /api/stores/{slug}/rules, landed-cost simulate_split_cart, POST /api/cart/export-csv (UTF-8 BOM + centavo reconciliation), and backend tests (84 passed non-frontend)."
+      "summary": "Updated .vscode/tasks.json & README.md to grocery-scout.localhost:8001; fixed Indaia default coords (-19.8634, -43.9667) + Expand-Contract repair; added Nominatim async geocoding & origin=home_address directions_url; implemented Haversine <= 6.0 km proximity-first branch & SLA selection in VtexAdapter."
     },
     "frontend-agent": {
-      "iteration_id": "iter-2026-12-12-13",
+      "iteration_id": "iter-2026-12-12-15",
       "status": "completed",
-      "summary": "Implemented S1C-7 Best Unit Value/Different Pack Size badges & Store->Aisle checklist.js, S1C-8 Pickup/Delivery ui-select, transport toggle, Store Rules modal, min-order warnings, CSV export button, and Node DOM-mock tests (15 passed, design_audit_gate.py exit 0)."
+      "summary": "Added inline emerald/dark SVG favicon to frontend/index.html; updated Indaia default coords and auto-geocode submission in frontend/js/state.js and frontend/js/dashboard.js; added frontend tests."
     },
     "test-runner-agent": {
-      "iteration_id": "iter-2026-12-12-13",
+      "iteration_id": "iter-2026-12-12-15",
       "status": "completed",
-      "summary": "Verified offline suite (.venv/bin/pytest -v: 99 passed, 4 deselected), design_audit_gate.py (exit 0), node --check (exit 0), and memory_check.py (exit 0)."
+      "pytest_passed": 113,
+      "pytest_deselected": 4,
+      "design_audit_exit": 0,
+      "js_syntax_exit": 0
     },
     "critic-agent": {
-      "iteration_id": "iter-2026-12-12-13",
+      "iteration_id": "iter-2026-12-12-15",
       "status": "completed",
       "summary": "Gate 2 review APPROVE (spec_axis=PASS, standards_axis=PASS, veto_reasons=[])."
     }

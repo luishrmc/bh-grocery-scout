@@ -888,8 +888,8 @@ def test_user_settings_singleton_seed_and_upsert(isolated_db_path: Path) -> None
         assert defaults["id"] == 1
         assert defaults["home_address"] == "R. Barão de Nepomuceno, 38, Belo Horizonte - MG"
         assert defaults["cep"] == "31270110"
-        assert defaults["home_lat"] == pytest.approx(-19.8659)
-        assert defaults["home_lng"] == pytest.approx(-43.9721)
+        assert defaults["home_lat"] == pytest.approx(-19.8634)
+        assert defaults["home_lng"] == pytest.approx(-43.9667)
 
         updated = upsert_user_settings(
             conn,
@@ -1498,3 +1498,47 @@ def test_expand_contract_store_rules_and_transport_cost_migration(tmp_path: Path
         stores_after = {s["slug"]: s for s in list_stores(conn)}
         assert stores_after["atacadao"]["min_order_delivery"] == pytest.approx(0.0)
         assert stores_after["atacadao"]["base_delivery_fee"] == pytest.approx(14.90)
+
+
+def test_init_db_repairs_legacy_indaia_default_coords_only_for_default_address(
+    tmp_path: Path,
+) -> None:
+    """Expand-Contract: init_db repairs (-19.8659, -43.9721) to (-19.8634, -43.9667) only for default address."""
+    from backend.database import get_user_settings, upsert_user_settings
+    from backend.models import DEFAULT_HOME_ADDRESS
+
+    db_path = tmp_path / "repair_indaia.db"
+    init_db(db_path)
+
+    # Simulate legacy DB row with default address + old Indaia coords
+    with get_db(db_path) as conn:
+        upsert_user_settings(
+            conn,
+            home_address=DEFAULT_HOME_ADDRESS,
+            cep="31270110",
+            home_lat=-19.8659,
+            home_lng=-43.9721,
+        )
+
+    init_db(db_path)
+    init_db(db_path)
+
+    with get_db(db_path) as conn:
+        repaired = get_user_settings(conn)
+        assert repaired["home_lat"] == pytest.approx(-19.8634)
+        assert repaired["home_lng"] == pytest.approx(-43.9667)
+
+        # Custom address with legacy coords must NOT be overwritten
+        upsert_user_settings(
+            conn,
+            home_address="Rua Personalizada, 99, Belo Horizonte - MG",
+            cep="31270110",
+            home_lat=-19.8659,
+            home_lng=-43.9721,
+        )
+
+    init_db(db_path)
+    with get_db(db_path) as conn:
+        custom = get_user_settings(conn)
+        assert custom["home_lat"] == pytest.approx(-19.8659)
+        assert custom["home_lng"] == pytest.approx(-43.9721)

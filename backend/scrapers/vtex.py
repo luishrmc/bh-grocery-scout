@@ -31,6 +31,8 @@ from backend.scrapers.base import (
     _to_base_units,
     build_maps_url,
     extract_pack_units,
+    haversine_km,
+    invoke_resolve_pickup_session,
     is_in_store_estimate,
     normalize_unit_price,
     normalize_wgs84_coords,
@@ -39,6 +41,7 @@ from backend.scrapers.base import (
 _SAO_PAULO_TZ = ZoneInfo("America/Sao_Paulo")
 _DEFAULT_TIMEOUT = 15.0
 _BATCH_SIM_CHUNK_SIZE = 15
+MAX_PREFERRED_PICKUP_DISTANCE_KM = 6.0
 _DEFAULT_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -722,10 +725,16 @@ class VtexAdapter:
             ) from exc
 
     async def resolve_pickup_session(
-        self, cep: str, pickup_point_id: str | None = None
+        self,
+        cep: str,
+        pickup_point_id: str | None = None,
+        *,
+        home_lat: float | None = None,
+        home_lng: float | None = None,
     ) -> StoreSessionConfig:
         """Discover the nearest pickup-in-point branch for a CEP or bind an explicit branch."""
         digits_cep = _clean_cep(cep)
+        home_coords = normalize_wgs84_coords(home_lat, home_lng)
         override_cookies, override_ua = load_session_overrides(self.store_slug)
         data = await self._request_json(
             "GET",
@@ -743,16 +752,29 @@ class VtexAdapter:
         if not isinstance(raw_items, list):
             raise StoreAdapterError(f"{self.store_slug} invalid pickup-points items list")
 
-        def _distance_key(entry: dict[str, Any]) -> float:
+        def _vtex_distance_key(entry: dict[str, Any]) -> float:
             dist = entry.get("distance")
             try:
                 return float(dist) if dist is not None else float("inf")
             except (TypeError, ValueError):
                 return float("inf")
 
+        def _proximity_sort_key(entry: dict[str, Any]) -> tuple[int, float, float]:
+            vtex_dist = _vtex_distance_key(entry)
+            if home_coords is None:
+                return (0, vtex_dist, vtex_dist)
+            pp = entry.get("pickupPoint") if isinstance(entry.get("pickupPoint"), dict) else {}
+            container = pp if isinstance(pp.get("address"), dict) else entry
+            _, _, cand_lat, cand_lng, _ = _extract_pickup_location(container)
+            if cand_lat is None or cand_lng is None:
+                return (2, float("inf"), vtex_dist)
+            dist_km = haversine_km(home_coords[0], home_coords[1], cand_lat, cand_lng)
+            tier = 0 if dist_km <= MAX_PREFERRED_PICKUP_DISTANCE_KM else 1
+            return (tier, dist_km, vtex_dist)
+
         sorted_items = sorted(
             [item for item in raw_items if isinstance(item, dict)],
-            key=_distance_key,
+            key=_proximity_sort_key if pickup_point_id is None else _vtex_distance_key,
         )
 
         selected_id = pickup_point_id
@@ -821,6 +843,8 @@ class VtexAdapter:
             branch_neighborhood=branch_neighborhood,
             latitude=latitude,
             longitude=longitude,
+            home_lat=home_coords[0] if home_coords is not None else None,
+            home_lng=home_coords[1] if home_coords is not None else None,
             maps_url=maps_url,
             sales_channel=sales_channel,
             region_id=region_id,
@@ -1040,6 +1064,9 @@ class VtexAdapter:
         candidate: CatalogCandidate,
         session: StoreSessionConfig,
         quantity: int,
+        *,
+        home_lat: float | None = None,
+        home_lng: float | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
         """Execute VTEX orderForms/simulation and filter SLAs for pickup-in-point."""
         digits_cep = _clean_cep(session.cep)
@@ -1076,11 +1103,18 @@ class VtexAdapter:
             and isinstance(logistics_info[0], dict)
             else {}
         )
-        pickup_slas = self._filter_pickup_slas(sim_log, session)
+        pickup_slas = self._filter_pickup_slas(
+            sim_log, session, home_lat=home_lat, home_lng=home_lng
+        )
         return data, sim_item, pickup_slas
 
     def _filter_pickup_slas(
-        self, sim_log: dict[str, Any], session: StoreSessionConfig
+        self,
+        sim_log: dict[str, Any],
+        session: StoreSessionConfig,
+        *,
+        home_lat: float | None = None,
+        home_lng: float | None = None,
     ) -> list[dict[str, Any]]:
         """Filter simulation logisticsInfo SLAs strictly to pickup-in-point."""
         slas = sim_log.get("slas") or []
@@ -1089,18 +1123,74 @@ class VtexAdapter:
             for sla in slas
             if isinstance(sla, dict) and sla.get("deliveryChannel") == "pickup-in-point"
         ]
-        if session.pickup_point_id:
-            matched_slas = [
+        if not pickup_slas:
+            return []
+
+        eff_lat = home_lat if home_lat is not None else session.home_lat
+        eff_lng = home_lng if home_lng is not None else session.home_lng
+        home_coords = normalize_wgs84_coords(eff_lat, eff_lng)
+
+        def _sla_distance_km(sla: dict[str, Any]) -> float | None:
+            if home_coords is None:
+                return None
+            info = sla.get("pickupStoreInfo")
+            if not isinstance(info, dict):
+                return None
+            _, _, sla_lat, sla_lng, _ = _extract_pickup_location(info)
+            if sla_lat is None or sla_lng is None:
+                return None
+            return haversine_km(home_coords[0], home_coords[1], sla_lat, sla_lng)
+
+        if session.pickup_point_pinned:
+            if session.pickup_point_id:
+                filtered = [
+                    sla
+                    for sla in pickup_slas
+                    if sla.get("pickupPointId") == session.pickup_point_id
+                    or sla.get("id") == session.pickup_point_id
+                ]
+                return sorted(filtered, key=_sla_sort_key)
+            return sorted(pickup_slas, key=_sla_sort_key)
+
+        matched_slas = (
+            [
                 sla
                 for sla in pickup_slas
                 if sla.get("pickupPointId") == session.pickup_point_id
                 or sla.get("id") == session.pickup_point_id
             ]
-            if matched_slas:
-                pickup_slas = matched_slas
-            elif session.pickup_point_pinned:
-                pickup_slas = []
-        return pickup_slas
+            if session.pickup_point_id
+            else []
+        )
+        if home_coords is None:
+            return sorted(matched_slas or pickup_slas, key=_sla_sort_key)
+
+        def _proximity_sort_key(sla: dict[str, Any]) -> tuple[int, float, float, int]:
+            dist_km = _sla_distance_km(sla)
+            tier = (
+                0
+                if (dist_km is not None and dist_km <= MAX_PREFERRED_PICKUP_DISTANCE_KM)
+                else 1
+            )
+            return (
+                tier,
+                dist_km if dist_km is not None else float("inf"),
+                *_sla_sort_key(sla),
+            )
+
+        has_preferred_sla = any(
+            (d := _sla_distance_km(sla)) is not None and d <= MAX_PREFERRED_PICKUP_DISTANCE_KM
+            for sla in pickup_slas
+        )
+        if matched_slas:
+            matched_preferred = any(
+                (d := _sla_distance_km(sla)) is not None and d <= MAX_PREFERRED_PICKUP_DISTANCE_KM
+                for sla in matched_slas
+            )
+            if matched_preferred or not has_preferred_sla:
+                return sorted(matched_slas, key=_proximity_sort_key)
+
+        return sorted(pickup_slas, key=_proximity_sort_key)
 
     async def _simulate_single_pickup_price(
         self,
@@ -1206,7 +1296,7 @@ class VtexAdapter:
                 None,
             )
 
-        selected_sla = min(pickup_slas, key=_sla_sort_key)
+        selected_sla = pickup_slas[0]
         raw_est = selected_sla.get("shippingEstimate")
         shipping_estimate = (
             str(raw_est).strip() if raw_est is not None and str(raw_est).strip() else None
@@ -1329,11 +1419,17 @@ class VtexAdapter:
         )
 
     async def quote_pickup(
-        self, candidate: CatalogCandidate, session: StoreSessionConfig, quantity: int = 1
+        self,
+        candidate: CatalogCandidate,
+        session: StoreSessionConfig,
+        quantity: int = 1,
+        *,
+        home_lat: float | None = None,
+        home_lng: float | None = None,
     ) -> PickupQuote:
         """Simulate checkout orderForm strictly for pickup-in-point with zero delivery fallback."""
         data, sim_item, pickup_slas = await self._simulate_pickup_order_form(
-            candidate, session, quantity
+            candidate, session, quantity, home_lat=home_lat, home_lng=home_lng
         )
         quote_obj, price = self._build_quote_from_sim_entry(
             candidate,
@@ -1367,6 +1463,9 @@ class VtexAdapter:
         candidates: list[CatalogCandidate],
         session: StoreSessionConfig,
         quantity: int = 1,
+        *,
+        home_lat: float | None = None,
+        home_lng: float | None = None,
     ) -> list[PickupQuote]:
         """Batch-simulate up to 15 SKUs per orderForms/simulation request with safe single-SKU fallback."""
         if not candidates:
@@ -1382,7 +1481,9 @@ class VtexAdapter:
 
         async def _quote_single_bounded(cand: CatalogCandidate) -> PickupQuote:
             async with single_sem:
-                return await self.quote_pickup(cand, session, quantity=quantity)
+                return await self.quote_pickup(
+                    cand, session, quantity=quantity, home_lat=home_lat, home_lng=home_lng
+                )
 
         async def _simulate_chunk(chunk: list[CatalogCandidate]) -> list[PickupQuote]:
             payload = {
@@ -1497,7 +1598,9 @@ class VtexAdapter:
                 if sim_log is None:
                     fallback_indices.append(req_idx)
                     continue
-                pickup_slas = self._filter_pickup_slas(sim_log, session)
+                pickup_slas = self._filter_pickup_slas(
+                    sim_log, session, home_lat=home_lat, home_lng=home_lng
+                )
                 quote_obj, price = self._build_quote_from_sim_entry(
                     cand,
                     session,
@@ -1588,7 +1691,12 @@ async def _run_cli(query: str, cep: str, store: str, limit: int) -> int:
             lines: list[str] = []
             adapter = VtexAdapter(slug, base_url, client=client)
             try:
-                session = await adapter.resolve_pickup_session(cep)
+                session = await invoke_resolve_pickup_session(
+                    adapter,
+                    cep,
+                    home_lat=-19.8634,
+                    home_lng=-43.9667,
+                )
                 branch_label = session.pickup_point_name or session.pickup_point_id
                 lines.append(
                     f"\n[{slug}] CEP={session.cep} Branch={branch_label} ({session.pickup_point_id})"

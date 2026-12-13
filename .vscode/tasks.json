@@ -5,13 +5,13 @@
       "id": "openDashboardBrowser",
       "type": "command",
       "command": "simpleBrowser.show",
-      "args": ["http://127.0.0.1:8001"]
+      "args": ["http://grocery-scout.localhost:8001"]
     },
     {
       "id": "openDocsBrowser",
       "type": "command",
       "command": "simpleBrowser.show",
-      "args": ["http://127.0.0.1:8001/docs"]
+      "args": ["http://grocery-scout.localhost:8001/docs"]
     }
   ],
   "tasks": [
@@ -50,7 +50,7 @@
       "label": "Scout: Open Dashboard in VS Code",
       "type": "shell",
       "command": "echo",
-      "args": ["Opening http://127.0.0.1:8001 in VS Code Simple Browser... (${input:openDashboardBrowser})"],
+      "args": ["Opening http://grocery-scout.localhost:8001 in VS Code Simple Browser... (${input:openDashboardBrowser})"],
       "presentation": {
         "reveal": "never"
       }
@@ -71,7 +71,7 @@
       "label": "Scout: Open API Docs (Swagger)",
       "type": "shell",
       "command": "echo",
-      "args": ["Opening http://127.0.0.1:8001/docs in VS Code Simple Browser... (${input:openDocsBrowser})"],
+      "args": ["Opening http://grocery-scout.localhost:8001/docs in VS Code Simple Browser... (${input:openDocsBrowser})"],
       "presentation": {
         "reveal": "never"
       }

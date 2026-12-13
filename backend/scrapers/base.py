@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import math
 import re
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -55,6 +56,8 @@ class StoreSessionConfig(BaseModel):
     branch_neighborhood: str | None = None
     latitude: float | None = None
     longitude: float | None = None
+    home_lat: float | None = None
+    home_lng: float | None = None
     maps_url: str | None = None
     seller_id: str = "1"
     sales_channel: str = "1"
@@ -86,6 +89,20 @@ def normalize_wgs84_coords(
     if lat == 0.0 and lng == 0.0:
         return None
     return (lat, lng)
+
+
+def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """Return spherical great-circle Haversine distance in kilometers."""
+    phi1, lambda1 = math.radians(lat1), math.radians(lng1)
+    phi2, lambda2 = math.radians(lat2), math.radians(lng2)
+    dphi = phi2 - phi1
+    dlambda = lambda2 - lambda1
+    a = (
+        math.sin(dphi / 2.0) ** 2
+        + math.cos(phi1) * math.cos(phi2) * (math.sin(dlambda / 2.0) ** 2)
+    )
+    c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+    return 6371.0 * c
 
 
 def build_maps_url(latitude: float | None, longitude: float | None) -> str | None:
@@ -258,7 +275,12 @@ class StoreAdapter(Protocol):
     """Async protocol implemented by all Click & Collect store adapters."""
 
     async def resolve_pickup_session(
-        self, cep: str, pickup_point_id: str | None = None
+        self,
+        cep: str,
+        pickup_point_id: str | None = None,
+        *,
+        home_lat: float | None = None,
+        home_lng: float | None = None,
     ) -> StoreSessionConfig: ...
 
     async def search_catalog(
@@ -266,7 +288,13 @@ class StoreAdapter(Protocol):
     ) -> list[CatalogCandidate]: ...
 
     async def quote_pickup(
-        self, candidate: CatalogCandidate, session: StoreSessionConfig, quantity: int = 1
+        self,
+        candidate: CatalogCandidate,
+        session: StoreSessionConfig,
+        quantity: int = 1,
+        *,
+        home_lat: float | None = None,
+        home_lng: float | None = None,
     ) -> PickupQuote: ...
 
     async def quote_pickup_batch(
@@ -274,6 +302,9 @@ class StoreAdapter(Protocol):
         candidates: list[CatalogCandidate],
         session: StoreSessionConfig,
         quantity: int = 1,
+        *,
+        home_lat: float | None = None,
+        home_lng: float | None = None,
     ) -> list[PickupQuote]:
         """Default fallback quoting candidates concurrently via quote_pickup."""
         if not candidates:
@@ -282,11 +313,46 @@ class StoreAdapter(Protocol):
 
         async def _quote_one(cand: CatalogCandidate) -> PickupQuote:
             async with sem:
-                if quantity == 1:
-                    return await self.quote_pickup(cand, session)
-                return await self.quote_pickup(cand, session, quantity=quantity)
+                kwargs: dict[str, Any] = {}
+                if quantity != 1:
+                    kwargs["quantity"] = quantity
+                if home_lat is not None or home_lng is not None:
+                    kwargs["home_lat"] = home_lat
+                    kwargs["home_lng"] = home_lng
+                return await self.quote_pickup(cand, session, **kwargs)
 
         return list(await asyncio.gather(*(_quote_one(cand) for cand in candidates)))
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+async def invoke_resolve_pickup_session(
+    adapter: StoreAdapter,
+    cep: str,
+    pickup_point_id: str | None = None,
+    *,
+    home_lat: float | None = None,
+    home_lng: float | None = None,
+) -> StoreSessionConfig:
+    """Call adapter.resolve_pickup_session, forwarding home_lat/home_lng when supported."""
+    fn = adapter.resolve_pickup_session
+    kwargs: dict[str, Any] = {}
+    if pickup_point_id is not None and _accepts_kwarg(fn, "pickup_point_id"):
+        kwargs["pickup_point_id"] = pickup_point_id
+    if (home_lat is not None or home_lng is not None) and (
+        _accepts_kwarg(fn, "home_lat") and _accepts_kwarg(fn, "home_lng")
+    ):
+        kwargs["home_lat"] = home_lat
+        kwargs["home_lng"] = home_lng
+    return await fn(cep, **kwargs)
 
 
 async def invoke_quote_pickup_batch(
@@ -294,15 +360,29 @@ async def invoke_quote_pickup_batch(
     candidates: list[CatalogCandidate],
     session: StoreSessionConfig,
     quantity: int = 1,
+    *,
+    home_lat: float | None = None,
+    home_lng: float | None = None,
 ) -> list[PickupQuote]:
     """Call adapter.quote_pickup_batch if defined, else fall back to StoreAdapter.quote_pickup_batch."""
     if not candidates:
         return []
     batch_fn = getattr(adapter, "quote_pickup_batch", None)
     if callable(batch_fn):
-        if quantity == 1:
-            return await batch_fn(candidates, session)
-        return await batch_fn(candidates, session, quantity=quantity)
+        kwargs: dict[str, Any] = {}
+        if quantity != 1:
+            kwargs["quantity"] = quantity
+        if (home_lat is not None or home_lng is not None) and (
+            _accepts_kwarg(batch_fn, "home_lat") and _accepts_kwarg(batch_fn, "home_lng")
+        ):
+            kwargs["home_lat"] = home_lat
+            kwargs["home_lng"] = home_lng
+        return await batch_fn(candidates, session, **kwargs)
     return await StoreAdapter.quote_pickup_batch(
-        adapter, candidates, session, quantity=quantity
+        adapter,
+        candidates,
+        session,
+        quantity=quantity,
+        home_lat=home_lat,
+        home_lng=home_lng,
     )

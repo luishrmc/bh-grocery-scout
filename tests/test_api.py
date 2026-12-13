@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -1824,21 +1825,28 @@ def test_settings_get_put_and_validation() -> None:
         assert defaults["id"] == 1
         assert defaults["home_address"] == "R. Barão de Nepomuceno, 38, Belo Horizonte - MG"
         assert defaults["cep"] == "31270110"
-        assert defaults["home_lat"] == -19.8659
-        assert defaults["home_lng"] == -43.9721
+        assert defaults["home_lat"] == -19.8634
+        assert defaults["home_lng"] == -43.9667
         assert defaults["updated_at"]
 
-        # Partial update normalizes CEP & strips address while preserving coordinates
-        partial = client.put(
-            "/api/settings",
-            json={"home_address": "  Av. Afonso Pena, 1500  ", "cep": "30130-005"},
+        # Partial update normalizes CEP & strips address while preserving coordinates when Nominatim returns []
+        orig_client = app.state.http_client
+        app.state.http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda req: httpx.Response(200, json=[]))
         )
+        try:
+            partial = client.put(
+                "/api/settings",
+                json={"home_address": "  Av. Afonso Pena, 1500  ", "cep": "30130-005"},
+            )
+        finally:
+            app.state.http_client = orig_client
         assert partial.status_code == 200
         p_data = partial.json()
         assert p_data["home_address"] == "Av. Afonso Pena, 1500"
         assert p_data["cep"] == "30130005"
-        assert p_data["home_lat"] == -19.8659
-        assert p_data["home_lng"] == -43.9721
+        assert p_data["home_lat"] == -19.8634
+        assert p_data["home_lng"] == -43.9667
 
         # Full coordinate update
         full = client.put(
@@ -1889,11 +1897,11 @@ def test_travel_metrics_and_split_cart_detour_math() -> None:
         )
         assert crf_sess.status_code == 200
         crf_data = crf_sess.json()
-        assert crf_data["distance_km"] == 1.17
-        assert crf_data["drive_minutes"] == 3
+        assert crf_data["distance_km"] == pytest.approx(0.54, abs=0.02)
+        assert crf_data["drive_minutes"] == 1
         assert (
             crf_data["directions_url"]
-            == "https://www.google.com/maps/dir/?api=1&origin=-19.8659,-43.9721&destination=-19.8654,-43.9632&travelmode=driving"
+            == "https://www.google.com/maps/dir/?api=1&origin=R.%20Bar%C3%A3o%20de%20Nepomuceno%2C%2038%2C%20Belo%20Horizonte%20-%20MG&destination=-19.8654,-43.9632&travelmode=driving"
         )
 
         sn_sess = client.put(
@@ -1999,9 +2007,12 @@ def test_travel_metrics_and_split_cart_detour_math() -> None:
         # Verify compare travel metrics
         compare = client.get("/api/watchlist/compare").json()
         p1_offers = {o["store_slug"]: o for o in compare["products"][0]["offers"]}
-        assert p1_offers["carrefour"]["distance_km"] == 1.17
-        assert p1_offers["carrefour"]["drive_minutes"] == 3
-        assert p1_offers["carrefour"]["directions_url"].startswith("https://www.google.com/maps/dir/")
+        assert p1_offers["carrefour"]["distance_km"] == pytest.approx(0.54, abs=0.02)
+        assert p1_offers["carrefour"]["drive_minutes"] == 1
+        assert (
+            "origin=R.%20Bar%C3%A3o%20de%20Nepomuceno%2C%2038%2C%20Belo%20Horizonte%20-%20MG"
+            in p1_offers["carrefour"]["directions_url"]
+        )
         p3_offer = compare["products"][2]["offers"][0]
         assert p3_offer["distance_km"] is None
         assert p3_offer["drive_minutes"] is None
@@ -2015,6 +2026,10 @@ def test_travel_metrics_and_split_cart_detour_math() -> None:
         best_single = sim_2["best_single_store"]
         assert best_single["round_trip_km"] == round(2.0 * best_single["distance_km"], 2)
         assert best_single["round_trip_minutes"] >= 1
+        assert (
+            "origin=R.%20Bar%C3%A3o%20de%20Nepomuceno%2C%2038%2C%20Belo%20Horizonte%20-%20MG"
+            in best_single["directions_url"]
+        )
         split = sim_2["optimal_split"]
         assert split["total_route_km"] > best_single["round_trip_km"]
         assert split["total_drive_minutes"] > best_single["round_trip_minutes"]
@@ -2046,7 +2061,7 @@ def test_travel_metrics_and_split_cart_detour_math() -> None:
         sessions_after = {s["store_slug"]: s for s in client.get("/api/stores/sessions").json()}
         assert sessions_after["supernosso"]["distance_km"] == 0.0
         assert sessions_after["supernosso"]["drive_minutes"] == 0
-        assert "origin=-19.9367,-43.9347" in sessions_after["carrefour"]["directions_url"]
+        assert "origin=Savassi" in sessions_after["carrefour"]["directions_url"]
 
 
 def test_manual_stores_search_isolation_and_manual_price_flow() -> None:
@@ -2610,8 +2625,8 @@ def test_cart_simulate_landed_cost_pickup_and_delivery() -> None:
         assert wf["transport_cost_per_km"] == pytest.approx(1.20)
         best_single = wf["best_single_store"]
         assert best_single["store_slug"] == "carrefour"
-        assert best_single["transport_fee"] == pytest.approx(2.81)  # round(2.34 * 1.20, 2)
-        assert best_single["landed_total"] == pytest.approx(40.81)
+        assert best_single["transport_fee"] == pytest.approx(1.30)  # round(1.08 * 1.20, 2)
+        assert best_single["landed_total"] == pytest.approx(39.30)
         split = wf["optimal_split"]
         expected_split_fee = round(split["total_route_km"] * 1.20, 2)
         assert split["transport_fee"] == pytest.approx(expected_split_fee)
@@ -2841,3 +2856,96 @@ def test_cart_export_csv_bom_and_centavo_reconciliation() -> None:
             ).status_code
             == 404
         )
+
+
+def test_nominatim_auto_geocoding_on_put_settings() -> None:
+    """PUT /api/settings auto-geocodes home_address via Nominatim when coords omitted, with fallback."""
+    calls: list[httpx.Request] = []
+    mode = {"behavior": "ok"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if mode["behavior"] == "ok":
+            return httpx.Response(
+                200,
+                json=[{"lat": "-19.9245", "lon": "-43.9352"}],
+            )
+        if mode["behavior"] == "empty":
+            return httpx.Response(200, json=[])
+        if mode["behavior"] == "error_500":
+            return httpx.Response(500, text="upstream error")
+        raise httpx.ConnectError("offline", request=request)
+
+    with TestClient(app) as client:
+        orig_client = app.state.http_client
+        app.state.http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            # 1) New home_address without coords -> Nominatim updates lat/lng
+            res1 = client.put(
+                "/api/settings",
+                json={"home_address": "Av. Afonso Pena, 1500, Belo Horizonte - MG"},
+            )
+            assert res1.status_code == 200
+            d1 = res1.json()
+            assert d1["home_lat"] == pytest.approx(-19.9245)
+            assert d1["home_lng"] == pytest.approx(-43.9352)
+            assert len(calls) == 1
+            assert "nominatim.openstreetmap.org/search" in str(calls[0].url)
+
+            # 2) Nominatim empty / 500 / network error -> graceful fallback to existing coords
+            for err_mode, addr in (
+                ("empty", "Rua Vazia, 10, BH"),
+                ("error_500", "Rua Erro 500, 20, BH"),
+                ("connect_error", "Rua Offline, 30, BH"),
+            ):
+                mode["behavior"] = err_mode
+                res_err = client.put("/api/settings", json={"home_address": addr})
+                assert res_err.status_code == 200
+                assert res_err.json()["home_address"] == addr
+                assert res_err.json()["home_lat"] == pytest.approx(-19.9245)
+                assert res_err.json()["home_lng"] == pytest.approx(-43.9352)
+
+            # 3) Explicit home_lat/home_lng skips Nominatim (0 additional requests)
+            calls_before = len(calls)
+            res_explicit = client.put(
+                "/api/settings",
+                json={
+                    "home_address": "Rua Explicit, 40, BH",
+                    "home_lat": -19.9367,
+                    "home_lng": -43.9347,
+                },
+            )
+            assert res_explicit.status_code == 200
+            assert len(calls) == calls_before
+            assert res_explicit.json()["home_lat"] == pytest.approx(-19.9367)
+            assert res_explicit.json()["home_lng"] == pytest.approx(-43.9347)
+        finally:
+            app.state.http_client = orig_client
+
+
+def test_directions_url_uses_encoded_origin_address() -> None:
+    """build_directions_url and API travel endpoints encode origin_address and fall back to coords."""
+    from backend.models import build_directions_url
+
+    encoded = build_directions_url(
+        -19.8634,
+        -43.9667,
+        -19.8654,
+        -43.9632,
+        origin_address="R. Barão de Nepomuceno, 38, Belo Horizonte - MG",
+    )
+    assert (
+        encoded
+        == "https://www.google.com/maps/dir/?api=1&origin=R.%20Bar%C3%A3o%20de%20Nepomuceno%2C%2038%2C%20Belo%20Horizonte%20-%20MG&destination=-19.8654,-43.9632&travelmode=driving"
+    )
+    fallback = build_directions_url(
+        -19.8634,
+        -43.9667,
+        -19.8654,
+        -43.9632,
+        origin_address="   ",
+    )
+    assert (
+        fallback
+        == "https://www.google.com/maps/dir/?api=1&origin=-19.8634,-43.9667&destination=-19.8654,-43.9632&travelmode=driving"
+    )

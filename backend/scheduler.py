@@ -17,6 +17,7 @@ from apscheduler.triggers.cron import CronTrigger
 
 from backend.database import (
     get_db,
+    get_user_settings,
     list_active_sku_links,
     list_store_sessions,
     list_stores,
@@ -30,6 +31,7 @@ from backend.scrapers.base import (
     StoreAdapterError,
     StoreSessionConfig,
     invoke_quote_pickup_batch,
+    invoke_resolve_pickup_session,
 )
 from backend.scrapers.vtex import (
     _DEFAULT_HEADERS,
@@ -57,7 +59,12 @@ def _default_adapter_factory(store_slug: str, base_url: str) -> StoreAdapter:
 _BASE_DEFAULT_ADAPTER_FACTORY = _default_adapter_factory
 
 
-def _session_from_row(row: dict[str, Any]) -> StoreSessionConfig:
+def _session_from_row(
+    row: dict[str, Any],
+    *,
+    home_lat: float | None = None,
+    home_lng: float | None = None,
+) -> StoreSessionConfig:
     return StoreSessionConfig(
         store_slug=str(row["store_slug"]),
         base_url=str(row["base_url"]),
@@ -68,6 +75,8 @@ def _session_from_row(row: dict[str, Any]) -> StoreSessionConfig:
         branch_neighborhood=row.get("branch_neighborhood"),
         latitude=row.get("latitude"),
         longitude=row.get("longitude"),
+        home_lat=home_lat,
+        home_lng=home_lng,
         maps_url=row.get("maps_url"),
         seller_id=str(row.get("seller_id") or "1"),
         sales_channel=str(row.get("sales_channel") or "1"),
@@ -93,6 +102,9 @@ async def _resolve_missing_sessions(
     missing_stores: list[dict[str, Any]],
     adapters: dict[str, StoreAdapter],
     cep: str,
+    *,
+    home_lat: float | None = None,
+    home_lng: float | None = None,
 ) -> tuple[dict[str, StoreSessionConfig], set[str]]:
     """Resolve missing store sessions over HTTP without holding SQLite connections."""
     resolved: dict[str, StoreSessionConfig] = {}
@@ -102,7 +114,12 @@ async def _resolve_missing_sessions(
         slug = str(store["slug"])
         adapter = adapters[slug]
         try:
-            session = await adapter.resolve_pickup_session(cep)
+            session = await invoke_resolve_pickup_session(
+                adapter,
+                cep,
+                home_lat=home_lat,
+                home_lng=home_lng,
+            )
             return slug, session
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed to resolve pickup session for %s: %s", slug, exc)
@@ -158,6 +175,9 @@ async def run_watchlist_scrape(
             sku_links = list_active_sku_links(conn)
             session_rows = list_store_sessions(conn)
             stores = list_stores(conn)
+            user_settings = get_user_settings(conn)
+        home_lat = user_settings.get("home_lat")
+        home_lng = user_settings.get("home_lng")
 
         stores_by_slug: dict[str, dict[str, Any]] = {str(s["slug"]): s for s in stores}
         sku_links = [
@@ -176,7 +196,9 @@ async def run_watchlist_scrape(
             }
 
         sessions_by_slug: dict[str, StoreSessionConfig] = {
-            str(row["store_slug"]): _session_from_row(row)
+            str(row["store_slug"]): _session_from_row(
+                row, home_lat=home_lat, home_lng=home_lng
+            )
             for row in session_rows
             if row.get("source_type") != "manual"
             and stores_by_slug.get(str(row["store_slug"]), {}).get("source_type") != "manual"
@@ -225,7 +247,11 @@ async def run_watchlist_scrape(
             if missing_stores:
                 default_cep = os.environ.get("SCOUT_DEFAULT_CEP", _DEFAULT_CEP)
                 newly_resolved, failed_store_slugs = await _resolve_missing_sessions(
-                    missing_stores, adapters, default_cep
+                    missing_stores,
+                    adapters,
+                    default_cep,
+                    home_lat=home_lat,
+                    home_lng=home_lng,
                 )
                 if newly_resolved:
                     with get_db() as conn:

@@ -266,6 +266,17 @@ def init_db(db_path: Path | str | None = None) -> Path:
                 DEFAULT_TRANSPORT_COST_PER_KM,
             ),
         )
+        conn.execute(
+            """
+            UPDATE user_settings
+            SET home_lat = ?, home_lng = ?, updated_at = datetime('now')
+            WHERE id = 1
+              AND home_address = ?
+              AND ABS(home_lat - (-19.8659)) < 1e-6
+              AND ABS(home_lng - (-43.9721)) < 1e-6
+            """,
+            (DEFAULT_HOME_LAT, DEFAULT_HOME_LNG, DEFAULT_HOME_ADDRESS),
+        )
         conn.executemany(
             """
             INSERT OR IGNORE INTO stores (slug, name, base_url, adapter_type, min_order_delivery)
@@ -297,6 +308,17 @@ def get_user_settings(conn: sqlite3.Connection) -> dict[str, Any]:
                 DEFAULT_HOME_LNG,
                 DEFAULT_TRANSPORT_COST_PER_KM,
             ),
+        )
+        conn.execute(
+            """
+            UPDATE user_settings
+            SET home_lat = ?, home_lng = ?, updated_at = datetime('now')
+            WHERE id = 1
+              AND home_address = ?
+              AND ABS(home_lat - (-19.8659)) < 1e-6
+              AND ABS(home_lng - (-43.9721)) < 1e-6
+            """,
+            (DEFAULT_HOME_LAT, DEFAULT_HOME_LNG, DEFAULT_HOME_ADDRESS),
         )
         row = conn.execute("SELECT * FROM user_settings WHERE id = 1").fetchone()
     assert row is not None

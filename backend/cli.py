@@ -11,6 +11,7 @@ from typing import Any
 from backend.database import (
     create_product,
     get_db,
+    get_user_settings,
     init_db,
     link_sku,
     list_stores,
@@ -18,7 +19,12 @@ from backend.database import (
     upsert_store_session,
 )
 from backend.scheduler import run_watchlist_scrape
-from backend.scrapers.base import CatalogCandidate, StoreAdapter, StoreSessionConfig
+from backend.scrapers.base import (
+    CatalogCandidate,
+    StoreAdapter,
+    StoreSessionConfig,
+    invoke_resolve_pickup_session,
+)
 from backend.scrapers.vtex import DEFAULT_VTEX_STORES, VtexAdapter
 
 AdapterFactory = Callable[[str, str], StoreAdapter]
@@ -44,6 +50,9 @@ async def _seed_watchlist(
 
     with get_db() as conn:
         stores = list_stores(conn)
+        user_settings = get_user_settings(conn)
+    home_lat = user_settings.get("home_lat")
+    home_lng = user_settings.get("home_lng")
     stores_by_slug = {str(store["slug"]): store for store in stores}
 
     selected_stores = [stores_by_slug[slug] for slug in target_slugs if slug in stores_by_slug]
@@ -53,7 +62,12 @@ async def _seed_watchlist(
     ) -> tuple[str, StoreSessionConfig | None, CatalogCandidate | None]:
         slug = str(store["slug"])
         adapter = factory(slug, str(store["base_url"]))
-        session = await adapter.resolve_pickup_session(cep)
+        session = await invoke_resolve_pickup_session(
+            adapter,
+            cep,
+            home_lat=home_lat,
+            home_lng=home_lng,
+        )
         candidates = await adapter.search_catalog(query, session, limit=1)
         return slug, session, (candidates[0] if candidates else None)
 

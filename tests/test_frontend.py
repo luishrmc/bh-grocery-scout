@@ -3069,3 +3069,170 @@ console.log(JSON.stringify({{
     assert out["revokedObjectUrls"] == ["blob:mock-1"]
 
 
+def test_frontend_svg_favicon_and_indaia_default_coords() -> None:
+    """Verify inline emerald/dark SVG favicon and updated Indaia default coordinates."""
+    index_html = (FRONTEND_DIR / "index.html").read_text()
+    state_js = (FRONTEND_DIR / "js" / "state.js").read_text()
+
+    assert '<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,' in index_html
+    assert "%230b1220" in index_html
+    assert "%2310b981" in index_html
+
+    assert 'value="-19.8634"' in index_html
+    assert 'value="-43.9667"' in index_html
+    assert "home_lat: -19.8634" in state_js
+    assert "home_lng: -43.9667" in state_js
+
+    lat_block = index_html.split('id="home-lat-input"', 1)[1].split(">", 1)[0]
+    lng_block = index_html.split('id="home-lng-input"', 1)[1].split(">", 1)[0]
+    assert "required" not in lat_block
+    assert "required" not in lng_block
+
+
+def test_frontend_home_settings_auto_geocode_omits_unchanged_or_blank_coords() -> None:
+    """Verify Home Origin Settings omits lat/lng for Nominatim auto-geocoding unless explicitly edited."""
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "node is required for JS syntax and DOM-mock verification"
+
+    script = f"""
+{_DOM_MOCK_PRELUDE}
+import {{ getState }} from {(FRONTEND_DIR / "js" / "state.js").as_uri()!r};
+import {{ bootstrap }} from {(FRONTEND_DIR / "js" / "dashboard.js").as_uri()!r};
+
+const {{ doc }} = createDomEnv();
+globalThis.document = doc;
+
+for (const id of [
+    "session-badges",
+    "home-origin-label",
+    "search-store-pills",
+    "compare-thead",
+    "compare-tbody",
+    "compare-empty",
+    "compare-subtitle",
+    "cart-items-list",
+    "cart-empty",
+    "cart-results",
+    "home-settings-modal",
+    "home-settings-form",
+    "home-settings-cancel-btn",
+    "status-banner",
+]) {{
+    const el = doc.createElement("div", {{ id }});
+    if (id.endsWith("-modal")) el.classList.add("hidden");
+}}
+
+for (const [id, val] of [
+    ["cep-input", "31270110"],
+    ["home-address-input", ""],
+    ["home-cep-input", ""],
+    ["home-lat-input", ""],
+    ["home-lng-input", ""],
+    ["home-transport-cost-input", "1.20"],
+]) {{
+    doc.createElement("input", {{ id, value: val }});
+}}
+doc.createElement("button", {{ id: "home-settings-btn" }});
+
+const putPayloads = [];
+let settingsState = {{
+    id: 1,
+    home_address: "R. Barão de Nepomuceno, 38, Belo Horizonte - MG",
+    cep: "31270110",
+    home_lat: -19.8634,
+    home_lng: -43.9667,
+    transport_cost_per_km: 1.2,
+    updated_at: "2026-12-12T12:00:00",
+}};
+
+globalThis.fetch = async (url, init = {{}}) => {{
+    const method = (init.method || "GET").toUpperCase();
+    const okJson = (data) => ({{
+        ok: true,
+        status: 200,
+        headers: {{ get: () => "application/json" }},
+        json: async () => data,
+    }});
+    if (url === "/api/health") return okJson({{ status: "ok", db_path: "/tmp/test.db", stores: [] }});
+    if (url === "/api/settings" && method === "GET") return okJson(settingsState);
+    if (url === "/api/settings" && method === "PUT") {{
+        const body = JSON.parse(init.body);
+        putPayloads.push(body);
+        settingsState = {{
+            ...settingsState,
+            ...body,
+            home_lat: body.home_lat ?? -19.8691,
+            home_lng: body.home_lng ?? -43.9662,
+        }};
+        return okJson(settingsState);
+    }}
+    if (url === "/api/stores") return okJson([]);
+    if (url === "/api/stores/sessions") return okJson([]);
+    if (url === "/api/compare") return okJson({{ items: [] }});
+    if (url === "/api/grocery-list") return okJson([]);
+    return okJson({{}});
+}};
+
+await bootstrap();
+
+// 1. Address changed without modifying lat/lng -> omits home_lat/home_lng
+await doc.getElementById("home-settings-btn").dispatchEvent({{ type: "click", bubbles: true }});
+doc.getElementById("home-address-input").value = "Av. Antônio Carlos, 6627, Pampulha, BH";
+await doc.getElementById("home-settings-form").dispatchEvent({{ type: "submit", bubbles: true }});
+const afterAutoGeocode = {{ lat: getState().settings.home_lat, lng: getState().settings.home_lng }};
+
+// 2. Address changed with blank lat/lng -> omits home_lat/home_lng
+await doc.getElementById("home-settings-btn").dispatchEvent({{ type: "click", bubbles: true }});
+doc.getElementById("home-address-input").value = "Rua Flor de Maio, 100, BH";
+doc.getElementById("home-lat-input").value = "";
+doc.getElementById("home-lng-input").value = "";
+await doc.getElementById("home-settings-form").dispatchEvent({{ type: "submit", bubbles: true }});
+
+// 3. Partial lat without lng -> blocked, no PUT request sent
+await doc.getElementById("home-settings-btn").dispatchEvent({{ type: "click", bubbles: true }});
+doc.getElementById("home-lat-input").value = "-19.87";
+doc.getElementById("home-lng-input").value = "";
+await doc.getElementById("home-settings-form").dispatchEvent({{ type: "submit", bubbles: true }});
+const toastText = doc.getElementById("status-banner").textContent;
+
+// 4. Address changed AND explicit lat/lng edited -> includes home_lat/home_lng
+await doc.getElementById("home-settings-btn").dispatchEvent({{ type: "click", bubbles: true }});
+doc.getElementById("home-address-input").value = "Av. Fleming, 500, Ouro Preto, BH";
+doc.getElementById("home-lat-input").value = "-19.871";
+doc.getElementById("home-lng-input").value = "-43.975";
+await doc.getElementById("home-settings-form").dispatchEvent({{ type: "submit", bubbles: true }});
+
+console.log(JSON.stringify({{ putPayloads, afterAutoGeocode, toastText }}));
+"""
+    proc = subprocess.run(
+        [node_bin, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out = json.loads(proc.stdout)
+
+    payloads = out["putPayloads"]
+    assert len(payloads) == 3
+
+    # Case 1: unmodified coords omitted -> backend auto-geocodes
+    assert payloads[0]["home_address"] == "Av. Antônio Carlos, 6627, Pampulha, BH"
+    assert "home_lat" not in payloads[0]
+    assert "home_lng" not in payloads[0]
+    assert out["afterAutoGeocode"] == {"lat": -19.8691, "lng": -43.9662}
+
+    # Case 2: blank coords omitted
+    assert payloads[1]["home_address"] == "Rua Flor de Maio, 100, BH"
+    assert "home_lat" not in payloads[1]
+    assert "home_lng" not in payloads[1]
+
+    # Case 3: partial coord blocked with toast
+    assert "both latitude and longitude" in out["toastText"].lower()
+
+    # Case 4: explicit edited coords preserved
+    assert payloads[2]["home_address"] == "Av. Fleming, 500, Ouro Preto, BH"
+    assert payloads[2]["home_lat"] == -19.871
+    assert payloads[2]["home_lng"] == -43.975
+
+
+

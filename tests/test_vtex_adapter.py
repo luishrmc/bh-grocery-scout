@@ -2089,3 +2089,324 @@ def test_run_cli_uses_pooled_client_and_quote_pickup_batch(
     out = capsys.readouterr().out
     for slug in vtex_mod.DEFAULT_VTEX_STORES:
         assert f"[{slug}]" in out
+
+
+def test_resolve_pickup_session_prefers_pampulha_branch_by_haversine() -> None:
+    """resolve_pickup_session prefers <= 6.0 km Haversine branch even if VTEX distance order differs."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/pickup-points"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "distance": 1.0,
+                            "pickupPoint": {
+                                "id": "belvedere_far",
+                                "friendlyName": "Carrefour Belvedere",
+                                "address": {
+                                    "street": "Rodovia BR-356",
+                                    "number": "3049",
+                                    "neighborhood": "Belvedere",
+                                    "geoCoordinates": [-43.9400, -19.9500],
+                                },
+                            },
+                        },
+                        {
+                            "distance": 4.5,
+                            "pickupPoint": {
+                                "id": "pampulha_near",
+                                "friendlyName": "Carrefour Pampulha",
+                                "address": {
+                                    "street": "Av. Antônio Carlos",
+                                    "number": "6600",
+                                    "neighborhood": "Pampulha",
+                                    "geoCoordinates": [-43.9632, -19.8654],
+                                },
+                            },
+                        },
+                    ]
+                },
+            )
+        return httpx.Response(200, json=[{"id": "reg1"}])
+
+    async def _run() -> StoreSessionConfig:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = VtexAdapter(
+                "carrefour",
+                "https://carrefourbrfood.vtexcommercestable.com.br",
+                client=client,
+            )
+            return await adapter.resolve_pickup_session(
+                "31270110",
+                home_lat=-19.8634,
+                home_lng=-43.9667,
+            )
+
+    session = asyncio.run(_run())
+    assert session.pickup_point_id == "pampulha_near"
+    assert session.pickup_branch_name == "Carrefour Pampulha"
+    assert session.home_lat == pytest.approx(-19.8634)
+    assert session.home_lng == pytest.approx(-43.9667)
+
+
+def test_unpinned_quote_pickup_and_batch_prefer_pampulha_sla_over_distant_sla() -> None:
+    """Unpinned quote_pickup and quote_pickup_batch prefer <= 6.0 km pickup-in-point SLA."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/orderForms/simulation"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "sku-1",
+                            "requestIndex": 0,
+                            "availability": "available",
+                            "sellingPrice": 2490,
+                            "priceDefinition": {"reason": None},
+                        }
+                    ],
+                    "logisticsInfo": [
+                        {
+                            "itemIndex": 0,
+                            "slas": [
+                                {
+                                    "id": "distant_1",
+                                    "pickupPointId": "distant_1",
+                                    "deliveryChannel": "pickup-in-point",
+                                    "shippingEstimate": "0bd",
+                                    "price": 0,
+                                    "pickupStoreInfo": {
+                                        "friendlyName": "Supernosso Belvedere",
+                                        "address": {
+                                            "street": "Av. Celso Porfírio Machado",
+                                            "neighborhood": "Belvedere",
+                                            "geoCoordinates": [-43.9400, -19.9500],
+                                        },
+                                    },
+                                },
+                                {
+                                    "id": "pampulha_near",
+                                    "pickupPointId": "pampulha_near",
+                                    "deliveryChannel": "pickup-in-point",
+                                    "shippingEstimate": "0bd",
+                                    "price": 0,
+                                    "pickupStoreInfo": {
+                                        "friendlyName": "Supernosso Pampulha",
+                                        "address": {
+                                            "street": "Av. Presidente Antônio Carlos",
+                                            "neighborhood": "Pampulha",
+                                            "geoCoordinates": [-43.9632, -19.8654],
+                                        },
+                                    },
+                                },
+                            ],
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    cand = CatalogCandidate(sku_id="sku-1", product_id="p1", title="Arroz 5kg")
+
+    async def _run() -> tuple[PickupQuote, list[PickupQuote]]:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = VtexAdapter(
+                "supernosso",
+                "https://www.supernosso.com",
+                client=client,
+            )
+            sess_single = StoreSessionConfig(
+                store_slug="supernosso",
+                base_url="https://www.supernosso.com",
+                cep="31270110",
+                pickup_point_id="distant_1",
+                pickup_point_pinned=False,
+                home_lat=-19.8634,
+                home_lng=-43.9667,
+            )
+            q_single = await adapter.quote_pickup(cand, sess_single)
+
+            sess_batch = StoreSessionConfig(
+                store_slug="supernosso",
+                base_url="https://www.supernosso.com",
+                cep="31270110",
+                pickup_point_id="distant_1",
+                pickup_point_pinned=False,
+                home_lat=-19.8634,
+                home_lng=-43.9667,
+            )
+            q_batch = await adapter.quote_pickup_batch([cand], sess_batch)
+            return q_single, q_batch
+
+    q_single, q_batch = asyncio.run(_run())
+    assert q_single.in_stock is True
+    assert q_single.pickup_point_id == "pampulha_near"
+    assert q_batch[0].in_stock is True
+    assert q_batch[0].pickup_point_id == "pampulha_near"
+
+
+def test_pinned_quote_pickup_preserves_strict_pickup_point_id() -> None:
+    """When pickup_point_pinned=True, only the pinned pickup_point_id is accepted."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/orderForms/simulation"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "sku-1",
+                            "requestIndex": 0,
+                            "availability": "available",
+                            "sellingPrice": 2490,
+                            "priceDefinition": {"reason": None},
+                        }
+                    ],
+                    "logisticsInfo": [
+                        {
+                            "itemIndex": 0,
+                            "slas": [
+                                {
+                                    "id": "pampulha_near",
+                                    "pickupPointId": "pampulha_near",
+                                    "deliveryChannel": "pickup-in-point",
+                                    "shippingEstimate": "0bd",
+                                    "price": 0,
+                                    "pickupStoreInfo": {
+                                        "friendlyName": "Supernosso Pampulha",
+                                        "address": {
+                                            "geoCoordinates": [-43.9632, -19.8654],
+                                        },
+                                    },
+                                }
+                            ],
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    cand = CatalogCandidate(sku_id="sku-1", product_id="p1", title="Arroz 5kg")
+
+    async def _run() -> PickupQuote:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = VtexAdapter(
+                "supernosso",
+                "https://www.supernosso.com",
+                client=client,
+            )
+            sess_pinned = StoreSessionConfig(
+                store_slug="supernosso",
+                base_url="https://www.supernosso.com",
+                cep="31270110",
+                pickup_point_id="distant_1",
+                pickup_point_pinned=True,
+                home_lat=-19.8634,
+                home_lng=-43.9667,
+            )
+            return await adapter.quote_pickup(cand, sess_pinned)
+
+    quote = asyncio.run(_run())
+    assert quote.in_stock is False
+
+
+def test_pampulha_sla_beats_distant_sla_with_cheaper_price_and_0bd_estimate() -> None:
+    """<= 6.0 km Pampulha SLA with 1bd/higher SLA price must beat distant 0bd/0 SLA."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/orderForms/simulation"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "sku-1",
+                            "requestIndex": 0,
+                            "availability": "available",
+                            "sellingPrice": 2490,
+                            "priceDefinition": {"reason": None},
+                        }
+                    ],
+                    "logisticsInfo": [
+                        {
+                            "itemIndex": 0,
+                            "slas": [
+                                {
+                                    "id": "distant_0bd",
+                                    "pickupPointId": "distant_0bd",
+                                    "deliveryChannel": "pickup-in-point",
+                                    "shippingEstimate": "0bd",
+                                    "price": 0,
+                                    "pickupStoreInfo": {
+                                        "friendlyName": "Supernosso Belvedere",
+                                        "address": {
+                                            "street": "Av. Celso Porfírio Machado",
+                                            "neighborhood": "Belvedere",
+                                            "geoCoordinates": [-43.9400, -19.9500],
+                                        },
+                                    },
+                                },
+                                {
+                                    "id": "pampulha_1bd",
+                                    "pickupPointId": "pampulha_1bd",
+                                    "deliveryChannel": "pickup-in-point",
+                                    "shippingEstimate": "1bd",
+                                    "price": 500,
+                                    "pickupStoreInfo": {
+                                        "friendlyName": "Supernosso Pampulha",
+                                        "address": {
+                                            "street": "Av. Presidente Antônio Carlos",
+                                            "neighborhood": "Pampulha",
+                                            "geoCoordinates": [-43.9632, -19.8654],
+                                        },
+                                    },
+                                },
+                            ],
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    cand = CatalogCandidate(sku_id="sku-1", product_id="p1", title="Arroz 5kg")
+
+    async def _run() -> tuple[PickupQuote, list[PickupQuote]]:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = VtexAdapter(
+                "supernosso",
+                "https://www.supernosso.com",
+                client=client,
+            )
+            sess_single = StoreSessionConfig(
+                store_slug="supernosso",
+                base_url="https://www.supernosso.com",
+                cep="31270110",
+                pickup_point_id="distant_0bd",
+                pickup_point_pinned=False,
+                home_lat=-19.8634,
+                home_lng=-43.9667,
+            )
+            q_single = await adapter.quote_pickup(cand, sess_single)
+
+            sess_batch = StoreSessionConfig(
+                store_slug="supernosso",
+                base_url="https://www.supernosso.com",
+                cep="31270110",
+                pickup_point_id="distant_0bd",
+                pickup_point_pinned=False,
+                home_lat=-19.8634,
+                home_lng=-43.9667,
+            )
+            q_batch = await adapter.quote_pickup_batch([cand], sess_batch)
+            return q_single, q_batch
+
+    q_single, q_batch = asyncio.run(_run())
+    assert q_single.in_stock is True
+    assert q_single.pickup_point_id == "pampulha_1bd"
+    assert q_single.shipping_estimate == "1bd"
+    assert q_batch[0].in_stock is True
+    assert q_batch[0].pickup_point_id == "pampulha_1bd"
+    assert q_batch[0].shipping_estimate == "1bd"

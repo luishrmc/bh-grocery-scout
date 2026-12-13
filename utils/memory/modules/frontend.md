@@ -1,17 +1,17 @@
 # Module Digest: `frontend`
 
 ## Sources
-  - frontend/index.html sha256=82679203122bef21673bcef765896e02b1c8ea2b508556d2063fbdead49b61f7
+  - frontend/index.html sha256=d40d85e38f1987ab024c9230956fc9ee4af8765063e4a5535479be9058799208
   - frontend/styles.css sha256=02cacae36f8bca35c04f61f1f05ba615eaf750a2989566aad6a117d553777e11
   - frontend/js/api.js sha256=55cb1909ee83e7f0fe86d083db9e6d40bf5ce60e083ff423b226049478e197f3
-  - frontend/js/state.js sha256=053f6d3555f61837700494a31c6e365d2238226e1e9aa5a2806ebde203d9af11
+  - frontend/js/state.js sha256=15495bd8450c34155e9afba7b8fede922a26d642a8b6e055c4fe6bb3d0754fcc
   - frontend/js/ui-select.js sha256=fdd25bab2f8ca1214ed04253029bbb114994e42a4aa4e786d5f13ee0329bdac8
   - frontend/js/search.js sha256=9f7139c82cc7231b1c36d5a782b598c63f483fce1e478b47bbf352f7ca3edbb2
   - frontend/js/grocery-list.js sha256=42d22cb3b455f5e8b0a5879badedd49ddbf0d9d087235df33e35ac8c21622fe9
   - frontend/js/checklist.js sha256=e59d03eefb48c8f839fa0fdb925d797ea1554621ca441a18798be5e8da5afd1d
   - frontend/js/charts.js sha256=a920b7279eab9df16c697fa954f8387a3b2f6767dbe28cfb482e1cfcf91e47d6
   - frontend/js/cart.js sha256=770ae619601ff2c7fb31fa3d9ce98ece7b32c5dffca324fc7456a8e0ed2b1af0
-  - frontend/js/dashboard.js sha256=c3fca16f668b77a427aaaf2d136b0397038c38f03c8d480842b3da8392b7b37a
+  - frontend/js/dashboard.js sha256=4fc4012f7001a9b39944a93058259ccc9c20183ec4fde1156a270c229c55b072
 ## Summary
 - Zero-build dark-mode ES module dashboard (`--scout-surface`, `--scout-border`, `--scout-accent`, `--scout-wholesale`, `.scout-badge-wholesale`, `.scout-badge-aisle`, `.scout-badge-unit-value`, `.scout-badge-pack-variance`, `.scout-badge-min-order`, `.scout-checklist-item`, `.scout-select*`, `.scout-table-wrap`, `tabular-nums`, `autocomplete="off"`, zero `<datalist>`, zero native `<select>`).
 - `ui-select.js`: accessible custom ARIA combobox/listbox (`renderSelectHtml`, `mountSelect`, `attachSelectContainer`, `getSelectValue`, `setSelectValue`, `openSelect`, `closeSelect`, `closeAllSelects`, `handleSelectKeydown`, `initSelectDelegation`) supporting keyboard `ArrowUp`/`ArrowDown`/`Home`/`End`/`Enter`/`Space`/`Escape`/`Tab` navigation and outside-click dismissal.

@@ -1,0 +1,15 @@
+services:
+  scout:
+    build: .
+    container_name: bh-grocery-scout
+    ports:
+      - "127.0.0.1:8001:8001"
+    volumes:
+      - "${HOME}/.local/share/bh-grocery-scout:/data"
+      - "/etc/localtime:/etc/localtime:ro"
+      - "/etc/timezone:/etc/timezone:ro"
+    environment:
+      - "DB_PATH=/data/grocery.db"
+      - "TZ=America/Sao_Paulo"
+    user: "${UID:-1000}:${GID:-1000}"
+    restart: unless-stopped

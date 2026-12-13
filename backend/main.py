@@ -74,6 +74,7 @@ from backend.models import (
     build_cart_export_csv,
     enrich_compare_travel,
     enrich_sessions_travel,
+    geocode_address_nominatim,
     simulate_split_cart,
 )
 from backend.scheduler import AdapterFactory, run_watchlist_scrape, start_scheduler, stop_scheduler
@@ -82,6 +83,7 @@ from backend.scrapers.base import (
     StoreSessionConfig,
     build_maps_url,
     invoke_quote_pickup_batch,
+    invoke_resolve_pickup_session,
     normalize_wgs84_coords,
 )
 from backend.scrapers.vtex import (
@@ -264,7 +266,7 @@ def get_settings() -> UserSettingsResponse:
 
 
 @app.put("/api/settings", response_model=UserSettingsResponse)
-def update_settings(payload: UserSettingsUpdate) -> UserSettingsResponse:
+async def update_settings(payload: UserSettingsUpdate) -> UserSettingsResponse:
     """Partially or fully update the singleton home origin address, CEP, coordinates, and transport cost."""
     fields = payload.model_fields_set
     for field_name in ("home_address", "cep", "home_lat", "home_lng", "transport_cost_per_km"):
@@ -276,44 +278,65 @@ def update_settings(payload: UserSettingsUpdate) -> UserSettingsResponse:
 
     with get_db() as conn:
         current = get_user_settings(conn)
-        resolved_address = (
-            payload.home_address
-            if "home_address" in fields and payload.home_address is not None
-            else str(current["home_address"])
+
+    resolved_address = (
+        payload.home_address
+        if "home_address" in fields and payload.home_address is not None
+        else str(current["home_address"])
+    )
+    raw_cep = (
+        payload.cep
+        if "cep" in fields and payload.cep is not None
+        else str(current["cep"])
+    )
+    resolved_cep = re.sub(r"\D", "", raw_cep)
+    if len(resolved_cep) != 8:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="CEP must contain 8 digits",
         )
-        raw_cep = (
-            payload.cep
-            if "cep" in fields and payload.cep is not None
-            else str(current["cep"])
-        )
-        resolved_cep = re.sub(r"\D", "", raw_cep)
-        if len(resolved_cep) != 8:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="CEP must contain 8 digits",
-            )
+
+    if "home_lat" in fields and "home_lng" in fields:
+        resolved_lat = float(payload.home_lat)  # type: ignore[arg-type]
+        resolved_lng = float(payload.home_lng)  # type: ignore[arg-type]
+    elif (
+        "home_address" in fields
+        and payload.home_address is not None
+        and "home_lat" not in fields
+        and "home_lng" not in fields
+    ):
+        http_client = getattr(app.state, "http_client", None)
+        geocoded = await geocode_address_nominatim(resolved_address, client=http_client)
+        if geocoded is not None:
+            resolved_lat, resolved_lng = geocoded
+        else:
+            resolved_lat = float(current["home_lat"])
+            resolved_lng = float(current["home_lng"])
+    else:
         resolved_lat = (
-            payload.home_lat
+            float(payload.home_lat)
             if "home_lat" in fields and payload.home_lat is not None
             else float(current["home_lat"])
         )
         resolved_lng = (
-            payload.home_lng
+            float(payload.home_lng)
             if "home_lng" in fields and payload.home_lng is not None
             else float(current["home_lng"])
         )
-        coords = normalize_wgs84_coords(resolved_lat, resolved_lng)
-        if coords is None:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="Coordinates must be finite non-zero WGS84 latitude and longitude",
-            )
-        raw_cost = current.get("transport_cost_per_km")
-        resolved_transport_cost = (
-            float(payload.transport_cost_per_km)
-            if "transport_cost_per_km" in fields and payload.transport_cost_per_km is not None
-            else (float(raw_cost) if raw_cost is not None else DEFAULT_TRANSPORT_COST_PER_KM)
+
+    coords = normalize_wgs84_coords(resolved_lat, resolved_lng)
+    if coords is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Coordinates must be finite non-zero WGS84 latitude and longitude",
         )
+    raw_cost = current.get("transport_cost_per_km")
+    resolved_transport_cost = (
+        float(payload.transport_cost_per_km)
+        if "transport_cost_per_km" in fields and payload.transport_cost_per_km is not None
+        else (float(raw_cost) if raw_cost is not None else DEFAULT_TRANSPORT_COST_PER_KM)
+    )
+    with get_db() as conn:
         updated = upsert_user_settings(
             conn,
             home_address=resolved_address,
@@ -592,6 +615,9 @@ async def search_products(
     with get_db() as conn:
         all_stores = list_stores(conn)
         saved_sessions = {row["store_slug"]: row for row in list_store_sessions(conn)}
+        user_settings = get_user_settings(conn)
+    home_lat = user_settings.get("home_lat")
+    home_lng = user_settings.get("home_lng")
 
     stores_by_slug = {row["slug"]: row for row in all_stores}
     if stores:
@@ -666,7 +692,12 @@ async def search_products(
 
         try:
             if saved is None or str(saved["cep"]) != normalized_cep or not saved.get("pickup_point_id"):
-                session = await adapter.resolve_pickup_session(normalized_cep)
+                session = await invoke_resolve_pickup_session(
+                    adapter,
+                    normalized_cep,
+                    home_lat=home_lat,
+                    home_lng=home_lng,
+                )
                 session_to_persist = session
             else:
                 session = StoreSessionConfig(
@@ -681,6 +712,8 @@ async def search_products(
                     branch_neighborhood=saved.get("branch_neighborhood"),
                     latitude=saved.get("latitude"),
                     longitude=saved.get("longitude"),
+                    home_lat=home_lat,
+                    home_lng=home_lng,
                     maps_url=saved.get("maps_url"),
                     seller_id=str(saved.get("seller_id") or "1"),
                     sales_channel=str(saved.get("sales_channel") or "1"),

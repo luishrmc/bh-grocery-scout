@@ -6,18 +6,20 @@ import csv
 import io
 import itertools
 import math
+import urllib.parse
 from datetime import datetime
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
+import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend.scrapers.base import build_maps_url, normalize_wgs84_coords
 
 DEFAULT_HOME_ADDRESS = "R. Barão de Nepomuceno, 38, Belo Horizonte - MG"
 DEFAULT_HOME_CEP = "31270110"
-DEFAULT_HOME_LAT = -19.8659
-DEFAULT_HOME_LNG = -43.9721
+DEFAULT_HOME_LAT = -19.8634
+DEFAULT_HOME_LNG = -43.9667
 DEFAULT_TRANSPORT_COST_PER_KM = 1.20
 DEFAULT_USER_SETTINGS: dict[str, Any] = {
     "id": 1,
@@ -32,6 +34,50 @@ EARTH_RADIUS_KM = 6371.0
 URBAN_ROAD_FACTOR = 1.25
 BH_AVG_SPEED_KMH = 28.0
 STALE_MANUAL_PRICE_DAYS = 14
+NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search"
+
+
+async def geocode_address_nominatim(
+    address: str,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[float, float] | None:
+    """Geocode a Brazilian street address via OpenStreetMap Nominatim; return (lat, lng) or None."""
+    cleaned = address.strip()
+    if not cleaned:
+        return None
+    params = {
+        "q": cleaned,
+        "format": "json",
+        "limit": "1",
+        "countrycodes": "br",
+    }
+    headers = {"User-Agent": "bh-grocery-scout/1.0 (local-first-app)"}
+    owns_client = client is None
+    http = client if client is not None else httpx.AsyncClient(timeout=5.0)
+    try:
+        resp = await http.get(
+            NOMINATIM_SEARCH_URL,
+            params=params,
+            headers=headers,
+            timeout=5.0,
+        )
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        if not isinstance(data, list) or not data:
+            return None
+        first = data[0]
+        if not isinstance(first, dict):
+            return None
+        lat = float(first["lat"])
+        lng = float(first["lon"])
+        return normalize_wgs84_coords(lat, lng)
+    except (httpx.HTTPError, ValueError, TypeError, KeyError):
+        return None
+    finally:
+        if owns_client:
+            await http.aclose()
 
 
 def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
@@ -77,15 +123,24 @@ def build_directions_url(
     origin_lng: float | None,
     dest_lat: float | None,
     dest_lng: float | None,
+    *,
+    origin_address: str | None = None,
 ) -> str | None:
-    """Build a Google Maps driving directions URL from origin to store coordinates."""
-    origin = normalize_wgs84_coords(origin_lat, origin_lng)
+    """Build a Google Maps driving directions URL from origin address (or coords) to store."""
     dest = normalize_wgs84_coords(dest_lat, dest_lng)
-    if origin is None or dest is None:
+    if dest is None:
         return None
+    cleaned_address = origin_address.strip() if isinstance(origin_address, str) else ""
+    if cleaned_address:
+        origin_param = urllib.parse.quote(cleaned_address, safe="")
+    else:
+        origin = normalize_wgs84_coords(origin_lat, origin_lng)
+        if origin is None:
+            return None
+        origin_param = f"{origin[0]},{origin[1]}"
     return (
         "https://www.google.com/maps/dir/?api=1"
-        f"&origin={origin[0]},{origin[1]}"
+        f"&origin={origin_param}"
         f"&destination={dest[0]},{dest[1]}"
         "&travelmode=driving"
     )
@@ -104,7 +159,13 @@ def compute_store_travel(
     return {
         "distance_km": dist,
         "drive_minutes": estimate_drive_minutes(dist),
-        "directions_url": build_directions_url(o_lat, o_lng, latitude, longitude),
+        "directions_url": build_directions_url(
+            o_lat,
+            o_lng,
+            latitude,
+            longitude,
+            origin_address=settings.get("home_address"),
+        ),
     }
 
 
